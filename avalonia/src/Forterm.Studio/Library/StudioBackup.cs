@@ -110,6 +110,8 @@ public sealed class StudioBackup
                 // Guards stay up, warnings on, and keys where they are.
                 Thresholds = now.Thresholds, Shortcuts = now.Shortcuts,
                 ConfirmPaste = now.ConfirmPaste || saved.ConfirmPaste, RightClickMenu = now.RightClickMenu || saved.RightClickMenu, CopyOnSelect = now.CopyOnSelect && saved.CopyOnSelect,
+                // Keeping typed commands on disk is not switched on by just any file.
+                RememberCommands = now.RememberCommands && saved.RememberCommands,
             };
             if (preferences != saved) stripped++;
         }

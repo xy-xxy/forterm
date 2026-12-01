@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using System.Globalization;
 using System.Threading.Tasks;
+using Avalonia;
 using Avalonia.Media;
 using XTerm.Buffer;
 using XTerm.Common;
@@ -219,6 +221,105 @@ namespace Iciclecreek.Terminal
             if (_terminal.BracketedPasteMode)
                 reviewed = $"\u001b[200~{reviewed}\u001b[201~";
             await SendToPtyAsync(deletion + reviewed);
+        }
+
+        private string? _ghostText;
+        private IBrush? _ghostBrush;
+
+        /// <summary>
+        /// Text drawn right after the cursor, in <see cref="GhostBrush"/>: something the host suggests the user may
+        /// type next. Drawn only on the normal screen, while no IME composition is shown, when the cursor is on screen,
+        /// clipped to the right edge. It is not in the buffer and nothing is sent; null draws nothing.
+        /// </summary>
+        public string? GhostText
+        {
+            get => _ghostText;
+            set
+            {
+                if (_ghostText == value)
+                    return;
+                _ghostText = value;
+                GhostDrawn = false;
+                // At once, not through the throttle: it is set on the UI thread, seldom, and Tab takes only what was drawn.
+                InvalidateVisual();
+            }
+        }
+
+        /// <summary>The last frame drew <see cref="GhostText"/> (at least its first character): what the user sees is
+        /// what the host would take. False until a frame has, and again as soon as it changes or a frame did not.</summary>
+        public bool GhostDrawn { get; private set; }
+
+        /// <summary>The brush of <see cref="GhostText"/>; null is the foreground at 45% opacity.</summary>
+        public IBrush? GhostBrush
+        {
+            get => _ghostBrush;
+            set
+            {
+                _ghostBrush = value;
+                InvalidateVisual();
+            }
+        }
+
+        /// <summary>The cell the cursor is in, in this view's coordinates (the gutter included); null when the cursor is
+        /// not in the rows on screen (scrolled back).</summary>
+        public Rect? CursorCell()
+        {
+            lock (_terminalLock)
+            {
+                var buffer = _terminal.Buffer;
+                int absolute = buffer.YBase + buffer.Y, viewportY = buffer.ViewportY;
+                if (absolute < viewportY || absolute >= viewportY + _terminal.Rows)
+                    return null;
+                double x = buffer.X * _charWidth * RowCellScale(absolute) + Math.Max(0, GutterWidth);
+                return new Rect(x, (absolute - viewportY) * _charHeight, _charWidth, _charHeight);
+            }
+        }
+
+        /// <summary>Draws <see cref="GhostText"/> after the cursor (see there for when).</summary>
+        private void RenderGhostText(DrawingContext context, int viewportY, double scale)
+        {
+            GhostDrawn = false;
+            var ghost = _ghostText;
+            if (string.IsNullOrEmpty(ghost) || _terminal.IsAlternateBufferActive || !string.IsNullOrEmpty(_inputMethodClient?.PreeditText))
+                return;
+
+            int cursorX = _terminal.Buffer.X;
+            int absoluteCursorY = _terminal.Buffer.YBase + _terminal.Buffer.Y;
+            if (absoluteCursorY < viewportY || absoluteCursorY >= viewportY + _terminal.Rows)
+                return;
+
+            int screenY = absoluteCursorY - viewportY;
+            var cellScale = RowCellScale(absoluteCursorY);
+            double posX = Snap(cursorX * _charWidth * cellScale, scale);
+            double posY = Snap(screenY * _charHeight, scale);
+            double cellHeight = Snap((screenY + 1) * _charHeight, scale) - posY;
+
+            var brush = _ghostBrush ?? new SolidColorBrush((GetValue(ForegroundProperty) as ISolidColorBrush)?.Color ?? Colors.Gray, 0.45);
+            var formattedText = new FormattedText(ghost, CultureInfo.CurrentCulture, FlowDirection.LeftToRight,
+                new Typeface(FontFamily, FontStyle, FontWeight), EffectiveFontSize, brush);
+            ApplyLigatureSetting(formattedText);
+
+            double textWidth = FitWidth(posX, formattedText.Width * cellScale, _terminal.Cols * _charWidth);
+            // Not even its first character fits: not drawn, and not to be taken.
+            if (textWidth < _charWidth * cellScale * 0.9)
+                return;
+
+            GhostDrawn = true;
+            using (context.PushClip(new Rect(posX, posY, textWidth, cellHeight)))
+            {
+                if (cellScale == 1.0)
+                {
+                    context.DrawText(formattedText, new Point(posX, posY));
+                }
+                else
+                {
+                    var toOrigin = Matrix.CreateTranslation(-posX, -posY);
+                    var widen = Matrix.CreateScale(cellScale, 1.0);
+                    var back = Matrix.CreateTranslation(posX, posY);
+                    using (context.PushTransform(toOrigin * widen * back))
+                        context.DrawText(formattedText, new Point(posX, posY));
+                }
+            }
         }
     }
 }

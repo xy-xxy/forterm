@@ -517,7 +517,7 @@
                   <CheckBox Content="连接、分组和隧道" IsChecked="{Binding RestoreConnections}"/>
                 </StackPanel>
                 <CheckBox IsChecked="{Binding RestoreTrusted}">
-                  <TextBlock TextWrapping="Wrap" FontSize="12" Text="这是我自己做的备份：同时恢复会自动执行或影响本机的内容（连接的初始执行、保活命令、算法偏好；空闲保活；本地终端程序；默认下载目录；粘贴确认、右键菜单、选中即复制；监控阈值；快捷键；自动锁定和启动时锁定）"/>
+                  <TextBlock TextWrapping="Wrap" FontSize="12" Text="这是我自己做的备份：同时恢复会自动执行或影响本机的内容（连接的初始执行、保活命令、算法偏好；空闲保活；本地终端程序；默认下载目录；粘贴确认、右键菜单、选中即复制；记住输入过的命令；监控阈值；快捷键；自动锁定和启动时锁定）"/>
                 </CheckBox>
                 <TextBlock Classes="hint" Text="{Binding PlanText}" TextWrapping="Wrap"/>
                 <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
@@ -592,6 +592,22 @@
               <StackPanel Spacing="3" Margin="0,0,16,0"><TextBlock Classes="h" Text="粘贴确认"/><TextBlock Classes="hint" Text="粘贴多行、很长或含控制字符的内容前，先预览确认。无论是否开启，控制字符都会去掉（换行和制表符保留）。"/></StackPanel>
               <ToggleSwitch Grid.Column="1" IsChecked="{Binding ConfirmPaste}" OnContent="已启用" OffContent="不启用" AutomationProperties.Name="粘贴确认"/>
             </Grid>
+          </Border>
+          <Border Classes="card" IsVisible="{Binding ShowHints}">
+            <StackPanel Spacing="10">
+              <Grid ColumnDefinitions="*,Auto">
+                <StackPanel Spacing="3" Margin="0,0,16,0"><TextBlock Classes="h" Text="命令提示"/><TextBlock Classes="hint" Text="在 shell 提示符后输入时，把最可能的命令用灰色显示在光标后，按 Tab 填入；其他候选列在下方，点击填入。来源：输入过的命令、快速命令、常用 Linux 命令。只填入你输入之后的部分，不会自动执行；有提示时 Tab 填入提示，没有提示时 Tab 照常交给 shell 补全。"/></StackPanel>
+                <ToggleSwitch Grid.Column="1" IsChecked="{Binding TerminalHints}" OnContent="已启用" OffContent="不启用" AutomationProperties.Name="命令提示"/>
+              </Grid>
+              <Grid ColumnDefinitions="*,Auto">
+                <StackPanel Spacing="3" Margin="0,0,16,0"><TextBlock Classes="h" Text="记住输入过的命令"/><TextBlock Classes="hint" Text="在提示符后按回车的命令，按主机分开记在本机数据目录里（明文，和 shell 自己的历史一样），下次作为提示。含 password、passwd、token、secret、-p密码、带密码的网址等字样的命令不记；以空格开头的命令也不记。"/></StackPanel>
+                <ToggleSwitch Grid.Column="1" IsChecked="{Binding RememberCommands}" OnContent="已启用" OffContent="不启用" AutomationProperties.Name="记住输入过的命令"/>
+              </Grid>
+              <StackPanel Orientation="Horizontal" Spacing="10">
+                <Button Classes="secondary" Content="清空命令历史" Command="{Binding ClearHistoryCommand}" AutomationProperties.Name="清空命令历史"/>
+                <TextBlock Classes="hint" VerticalAlignment="Center" Text="{Binding HistoryText}"/>
+              </StackPanel>
+            </StackPanel>
           </Border>
           <Border Classes="card" IsVisible="{Binding ShowCopySelect}">
             <Grid ColumnDefinitions="*,Auto">

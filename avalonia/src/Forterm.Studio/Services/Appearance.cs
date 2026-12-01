@@ -32,6 +32,11 @@ public sealed record StudioPreferences
     public bool ConfirmPaste { get; init; } = true;
     /// <summary>"选中即复制".</summary>
     public bool CopyOnSelect { get; init; }
+    /// <summary>"命令提示" (alpha.23): suggestions while typing at a shell prompt, Tab takes the grey one.</summary>
+    public bool TerminalHints { get; init; } = true;
+    /// <summary>"记住输入过的命令": commands typed at a prompt are kept per host in the data directory (see
+    /// <see cref="Services.CommandHistory"/>) and suggested again.</summary>
+    public bool RememberCommands { get; init; } = true;
     /// <summary>One of <see cref="Appearance.CursorStyles"/>.</summary>
     public string CursorStyle { get; init; } = "bar";
     public bool CursorBlink { get; init; } = true;

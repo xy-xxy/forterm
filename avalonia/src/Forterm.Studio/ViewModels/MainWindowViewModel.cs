@@ -25,6 +25,8 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         Accounts = accounts ?? new AccountStore(null);
         QuickCommands = quickCommands ?? new QuickCommandStore(null);
         this.settingsDirectory = settingsDirectory;
+        // One history per data directory, shared by every window.
+        Hints = new CommandHints(settingsDirectory == null ? new CommandHistory(null) : CommandHistory.For(settingsDirectory));
         this.interaction = interaction;
         this.knownHosts = knownHosts;
         this.options = options;
@@ -207,11 +209,13 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>Opens the settings window at a category.</summary>
-    public void OpenSettings(string section) => interaction.ShowSettings(new SettingsViewModel(settingsDirectory, QuickCommands, library, interaction, Access) { Section = section });
+    public void OpenSettings(string section) => interaction.ShowSettings(new SettingsViewModel(settingsDirectory, QuickCommands, library, interaction, Access) { Section = section, History = Hints.History });
 
     public LibraryViewModel Home { get; }
     public AccountStore Accounts { get; }
     public QuickCommandStore QuickCommands { get; }
+    /// <summary>"命令提示" of every terminal, and the commands typed before (per host).</summary>
+    public CommandHints Hints { get; }
     public ObservableCollection<WorkspaceViewModel> Workspaces { get; } = new();
 
     public object Selected
@@ -327,6 +331,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
     void Add(WorkspaceViewModel workspace)
     {
         workspace.QuickCommands = QuickCommands;
+        workspace.Hints = Hints;
         workspace.ShowSettings = OpenSettings;
         workspace.SavePreferences = SavePreferences;
         workspace.Sessions = () => Workspaces;

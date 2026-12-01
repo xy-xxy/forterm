@@ -215,6 +215,10 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
         tab.Control.PasteFilter = text => ReviewPasteAsync(tab, text);
         tab.Control.PasteSender = (head, text, bracketed) => SendPasteAsync(tab, head, text, bracketed);
         tab.Control.FindRequested += () => { if (ReferenceEquals(activeTab, tab)) Find.Open(); };
+        // "命令提示": suggestions for what is typed at a prompt; Tab or a click types the rest, as the user.
+        tab.Control.Suggest = input => Appearance.Current is { TerminalHints: true } p && Hints is { } hints ? hints.Suggest(HistoryKey, input, QuickCommands?.Commands, p.RememberCommands) : null;
+        tab.Control.AcceptHint = text => WriteTerminalAsync(tab, text, "命令提示", byUser: true);
+        tab.Control.CommandEntered = command => { if (Appearance.Current is { TerminalHints: true, RememberCommands: true }) Hints?.History.Add(HistoryKey, command); };
         tab.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(TerminalTabViewModel.IsRecording)) Raise(nameof(IsRecording));

@@ -160,6 +160,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         new("rightclick", "terminal", "右键菜单", "右键 菜单 鼠标 复制 粘贴"),
         new("paste", "terminal", "粘贴确认", "粘贴 确认 多行 剪贴板 预览"),
         new("copysel", "terminal", "选中即复制", "选中 复制 剪贴板 自动"),
+        new("hints", "terminal", "命令提示", "命令提示 提示 补全 自动补全 历史 命令历史 Tab"),
         new("record", "terminal", "会话记录", "会话 记录 日志 录制 文件"),
         new("idle", "terminal", "空闲保活", "空闲保活 保活 心跳 键盘 输入 超时 断开 防踢"),
         new("protect", "terminal", "会话保护", "会话保护 心跳 保活 重连"),
@@ -362,7 +363,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
                 nameof(ShowPresets), nameof(ShowNavColor), nameof(ShowAccent), nameof(ShowFollow), nameof(ShowUiFont), nameof(ShowScale),
                 nameof(ShowTermFont), nameof(ShowTermSize), nameof(ShowScheme), nameof(ShowProtect), nameof(ShowShell), nameof(ShowShellArgs), nameof(ShowLocalTerm), nameof(ShowAbout),
                 nameof(Shown), nameof(ShowEditorSection), nameof(ShowFilesSection), nameof(ShowLayoutSection), nameof(ShowMonitorSection), nameof(ShowBackupSection), nameof(ShowAccessSection),
-                nameof(ShowHighlightSection), nameof(ShowQuickSection), nameof(ShowKeysSection), nameof(ShowLockSection), nameof(ShowMotion), nameof(ShowCursor), nameof(ShowScrollback), nameof(ShowRightClick), nameof(ShowPaste), nameof(ShowCopySelect), nameof(ShowRecord),
+                nameof(ShowHighlightSection), nameof(ShowQuickSection), nameof(ShowKeysSection), nameof(ShowLockSection), nameof(ShowMotion), nameof(ShowCursor), nameof(ShowScrollback), nameof(ShowRightClick), nameof(ShowPaste), nameof(ShowCopySelect), nameof(ShowHints), nameof(ShowRecord),
             }) Raise(name);
         }
     }
@@ -410,6 +411,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     public bool ShowRightClick => visible.Contains("rightclick");
     public bool ShowPaste => visible.Contains("paste");
     public bool ShowCopySelect => visible.Contains("copysel");
+    public bool ShowHints => visible.Contains("hints");
     public bool ShowRecord => visible.Contains("record");
     public bool ShowShell => visible.Contains("shell");
     public bool ShowShellArgs => visible.Contains("shellargs");
@@ -463,6 +465,19 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     }
     public bool ConfirmPaste { get => prefs.ConfirmPaste; set => Commit(p0 => p0 with { ConfirmPaste = value }); }
     public bool CopyOnSelect { get => prefs.CopyOnSelect; set => Commit(p0 => p0 with { CopyOnSelect = value }); }
+
+    // 命令提示
+    public bool TerminalHints { get => prefs.TerminalHints; set => Commit(p0 => p0 with { TerminalHints = value }); }
+    public bool RememberCommands { get => prefs.RememberCommands; set => Commit(p0 => p0 with { RememberCommands = value }); }
+    /// <summary>The commands typed before (set by the window); "清空" removes them.</summary>
+    public CommandHistory? History { get; init; }
+    public string HistoryText => History is { } h ? (h.Count > 0 ? $"已记住 {h.Count} 条" : "还没有记住命令") : "";
+    public ICommand ClearHistoryCommand => clearHistory ??= new RelayCommand(() =>
+    {
+        History?.Clear();
+        Raise(nameof(HistoryText));
+    });
+    ICommand? clearHistory;
 
     // 空闲保活
     public bool IdleKeepAlive { get => prefs.IdleKeepAlive; set => Commit(p0 => p0 with { IdleKeepAlive = value }); }
@@ -949,7 +964,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
             nameof(FollowSystem), nameof(UseMotion), nameof(UiScalePercent), nameof(UiScaleText), nameof(TerminalFontSize), nameof(LocalShell), nameof(LocalShellStatus),
             nameof(NavColorIsDefault), nameof(UiFont), nameof(TerminalFont), nameof(Scheme), nameof(LocalShellArgs), nameof(LocalShellArgsStatus),
             nameof(LocalShellArgsInvalid), nameof(LocalTerminalType), nameof(CursorStyle), nameof(CursorBlink), nameof(Scrollback), nameof(RightClick),
-            nameof(ConfirmPaste), nameof(CopyOnSelect), nameof(Highlight),
+            nameof(ConfirmPaste), nameof(CopyOnSelect), nameof(TerminalHints), nameof(RememberCommands), nameof(HistoryText), nameof(Highlight),
             nameof(IdleKeepAlive), nameof(IdleMinutes), nameof(IdleInput), nameof(IdleInputNote), nameof(IdleHours), nameof(IdleFullScreen),
             nameof(EditorFont), nameof(EditorFontSize), nameof(EditorWrap), nameof(EditorWhitespace), nameof(EditorLineNumbers), nameof(EditorColours), nameof(EditorSpaces), nameof(EditorTab), nameof(HasLanguages), nameof(LanguagesText),
             nameof(FileSort), nameof(FileSortDescending), nameof(ShowHiddenFiles), nameof(FileDetails), nameof(NotifyTransfers), nameof(HasDownloadFolder), nameof(DownloadFolderText),

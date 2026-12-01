@@ -53,6 +53,7 @@ public sealed partial class StudioTerminalControl : TerminalControl
         AddHandler(PointerReleasedEvent, OnReleased, RoutingStrategies.Bubble, handledEventsToo: true);
         AddHandler(ContextRequestedEvent, OnContextRequested, RoutingStrategies.Tunnel);
         AddHandler(KeyDownEvent, OnShortcut, RoutingStrategies.Tunnel);
+        InitHints();
     }
 
     // ---------- mouse and shortcuts ----------

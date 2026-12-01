@@ -25,3 +25,10 @@ Additions live in TerminalView.Forterm.cs, with forwarding members on TerminalCo
 ## Studio 0.4.0-alpha.10 (paste-sender-v18)
 
 - `PasteSender`: when set, a paste that `PasteFilter` let through is handed to the host instead of being written: the keys that delete a keyboard selection the paste replaces (or ""), the text, and whether the program asked for bracketed paste (the text is not wrapped yet). Studio uses it to send a long paste in pieces that can be stopped while the server does not read, and to close a bracket it opened. The view calls it while it holds its own input semaphore, so the paste stays in line with keys typed before and after it, on the caller's thread. Null by default: the view writes the paste itself, as before (and as Forterm.Desktop does).
+
+## Studio 0.4.0-alpha.23 (ghost-text-v19)
+
+- `GhostText` / `GhostBrush`: text the host suggests, drawn right after the cursor like the IME composition (same position, scale of the row, clip at the right edge), without a background and only on the normal screen, while no composition is shown and the cursor row is on screen. It is not in the buffer and nothing is sent. Null by default: nothing is drawn.
+- `GhostDrawn`: whether the last frame drew `GhostText` (at least its first character); false again as soon as it changes. The host takes a suggestion only when it was drawn. Setting `GhostText` or `GhostBrush` invalidates at once (`InvalidateVisual`), not through the render throttle: it happens on the UI thread and seldom.
+- `CursorCell()`: the cursor's cell in the view's coordinates, gutter included (the arithmetic of the IME rectangle), or null when it is scrolled off; the host places its own list of suggestions under it.
+- `TerminalView.Render.cs` calls `RenderGhostText` after `RenderPreeditText`; the only change to that file. `FORTERM.patch` has a section for it now, and `FORTERM-UPSTREAM.json` lists it and the new patch's SHA-256 (the recorded one had not followed the alpha.10 patch).

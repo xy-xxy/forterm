@@ -177,6 +177,13 @@ public sealed partial class WorkspaceViewModel
 
     // ---------- quick commands ----------
 
+    /// <summary>"命令提示" (set by the window).</summary>
+    internal CommandHints? Hints { get; set; }
+
+    /// <summary>Whose typed commands are suggested here: this host and port; for a session the controller opened (its user
+    /// a one-time ticket, its host the bastion) also its title, the machine's name; the local terminal its own.</summary>
+    internal string HistoryKey => Kind == WorkspaceKind.Local ? "local" : CommandHistory.Key(Host, Port, IsLaunchedSession ? Title : null);
+
     public QuickCommandStore? QuickCommands
     {
         get => quickCommands;

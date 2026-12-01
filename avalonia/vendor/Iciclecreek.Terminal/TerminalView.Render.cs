@@ -510,6 +510,9 @@ namespace Iciclecreek.Terminal
 
                 // Render IME preedit (composition) text overlay
                 RenderPreeditText(context, viewportY, scale);
+
+                // Forterm: a suggestion after the cursor (TerminalView.Forterm.cs).
+                RenderGhostText(context, viewportY, scale);
             }
             catch (Exception ex)
             {

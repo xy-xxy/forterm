@@ -42,11 +42,12 @@
     "TerminalControl.cs",
     "TerminalView.Input.cs",
     "TerminalView.Pty.cs",
+    "TerminalView.Render.cs",
     "TerminalView.Viewport.cs",
     "TerminalView.cs",
     "Themes/Generic.axaml"
   ],
-  "patchSHA256": "3132a4c437c4a2c99f0fea732be681ad36481e0b16c10dd29acea63b16f5c798",
+  "patchSHA256": "a9a77b7c02efa7822fbe8ade112c77a77ac58e3d74eb33219db60bbb795f39f0",
   "sourceArchiveSHA256": "54978b48bb2445cbd020567bf7825096ef83ce001557d499bea4010e643af9ff",
   "addedFiles": [
     "TerminalView.Forterm.cs"
