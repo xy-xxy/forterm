@@ -341,6 +341,19 @@ public sealed partial class WorkspaceView : UserControl
 
     MenuFlyout? linkFlyout;
 
+    /// <summary>How wide the transfer list is (its 400 and the flyout's frame).</summary>
+    internal const double TransferListWidth = 420;
+
+    /// <summary>"传输管理" opens downwards, to the right of its button where the window has room for the list, otherwise to
+    /// its left: the button is near the left edge in a terminal session and at the right edge where files fill the window,
+    /// and on Windows a list that leaves the window goes onto the desktop.</summary>
+    internal static PlacementMode TransferSide(Control button)
+    {
+        if (TopLevel.GetTopLevel(button) is not { } top || button.TranslatePoint(new Point(0, 0), top) is not { } at) return PlacementMode.BottomEdgeAlignedLeft;
+        double right = top.Bounds.Width - at.X, left = at.X + button.Bounds.Width;
+        return right >= TransferListWidth || right >= left ? PlacementMode.BottomEdgeAlignedLeft : PlacementMode.BottomEdgeAlignedRight;
+    }
+
     /// <summary>What a menu shows, filled each time it opens. Avalonia 12 does not show what is added to a MenuFlyout's
     /// own Items while it opens: the menu opened empty, two pixels wide, which on Windows is no menu at all ("关联文件会话"
     /// and "排序和显示" did nothing, alpha.14). A list given as its ItemsSource before it first opens is followed.</summary>
@@ -354,6 +367,8 @@ public sealed partial class WorkspaceView : UserControl
     /// <summary>The file sessions that are open, to choose from.</summary>
     void WireLinks()
     {
+        var transfers = this.FindControl<Button>("TransferButton")!;
+        if (transfers.Flyout is Flyout list) list.Opening += (_, _) => list.Placement = TransferSide(transfers);
         foreach (string name in new[] { "LinkButton", "OfferLink" })
             if (this.FindControl<Button>(name)!.Flyout is MenuFlyout menu)
             {

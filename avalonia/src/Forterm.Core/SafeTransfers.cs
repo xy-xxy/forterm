@@ -108,10 +108,12 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
     async Task UploadContentAsync(RemoteDirectoryBinding d, RemoteFileVersion target, long length, string hash, bool replaceApproved,
         Func<CancellationToken, Task<Stream>> openInput, Func<CancellationToken, Task> checkInput, IProgress<TransferProgress> progress, CancellationToken ct)
     {
-
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, d.Source.Closed); lifetime.CancelAfter(options.OverallTimeout); var token = lifetime.Token;
         string temp = d.Path.TrimEnd('/') + "/.forterm-upload-" + Guid.NewGuid().ToString("N"); bool created = false, committing = false; SftpFileStream? staging = null;
-        bool byPath = d.Source.PathStampWhenHandleFails; RemoteStamp? pathCreated = null;
+        // A server that cannot say what an open file is (PathStampWhenHandleFails, Studio only; a bastion answered FSTAT with
+        // "failure", and the path of a file still open for writing with "No such file"): once its handle refuses, the temporary
+        // file is closed and checked by its path instead. A server that answers keeps every check by handle.
+        bool byPath = false;
         try
         {
             await checkInput(token); await CheckRemote(d, target, token);
@@ -122,66 +124,76 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
             {
                 staging = await Metadata(t => d.Source.Client.OpenRawAsync(temp, FileMode.CreateNew, FileAccess.Write, t), token);
                 created = true;
-                // The owner, group and mode the temporary file got: what is checked and committed must still have them.
-                if (byPath) pathCreated = await Stat(d.Source, temp, token);
+                byPath = d.Source.PathStampWhenHandleFails && !await HandleAnswers(staging, token);
                 copied = await Copy(input, staging, length, progress, token);
             }
             progress.Report(new(copied.Bytes, length, "校验内容"));
-            // The path as it is before its content is read back: what is committed is what was checked (when the server
-            // cannot say what an open file is, PathStampWhenHandleFails).
-            var pathChecked = byPath ? await Stat(d.Source, temp, token) : null;
-            if (byPath && (pathCreated == null || pathChecked == null || pathChecked.User != pathCreated.User || pathChecked.Group != pathCreated.Group || pathChecked.Mode != pathCreated.Mode))
-                throw new IOException("临时上传路径已被替换，未提交");
-            if (copied.Hash != hash || await HashRemote(d.Source, temp, token, length) != copied.Hash) throw new IOException("上传内容校验失败，未提交目标");
-            if (target.Stamp != null && byPath)
+            if (!byPath)
             {
-                // The same as below, by the path where the server cannot do it by the open file: the old owner and group, and
-                // its mode, set by the open file where the server can and by the path where it cannot, read back by the path.
-                if (pathChecked!.User != target.Stamp.User || pathChecked.Group != target.Stamp.Group) throw new IOException("无法保留旧目标的所有者或组，未提交覆盖");
-                short mode = short.Parse(Convert.ToString((int)target.Stamp.Mode, 8), System.Globalization.CultureInfo.InvariantCulture);
                 try
                 {
-                    try { await Metadata(async t => { await staging!.SetHandlePermissionsAsync(mode, t); return true; }, token); }
-                    catch (SftpException e) when (e is not SftpPathNotFoundException) { await Metadata(t => Task.Run(() => { d.Source.Client.ChangePermissions(temp, mode); return true; }, t), token); }
+                    if (copied.Hash != hash || await HashRemote(d.Source, temp, token, length) != copied.Hash) throw new IOException("上传内容校验失败，未提交目标");
+                    if (target.Stamp != null)
+                    {
+                        var temporaryStamp = RemoteStamp.From(await Metadata(t => staging!.ReadHandleAttributesAsync(t), token));
+                        if (temporaryStamp == null || temporaryStamp.User != target.Stamp.User || temporaryStamp.Group != target.Stamp.Group) throw new IOException("无法保留旧目标的所有者或组，未提交覆盖");
+                        try { await Metadata(async t => { await staging!.SetHandlePermissionsAsync(short.Parse(Convert.ToString((int)target.Stamp.Mode, 8), System.Globalization.CultureInfo.InvariantCulture), t); return true; }, token); }
+                        catch (TimeoutException) { d.Source.Dispose(); throw; }
+                        catch (OperationCanceledException) { d.Source.Dispose(); throw; }
+                        if ((await Metadata(t => staging!.ReadHandleAttributesAsync(t), token)).PermissionBits != target.Stamp.Mode) throw new IOException("服务器未保留目标权限，未提交覆盖");
+                    }
+                    var handleVersion = RemoteStamp.From(await Metadata(t => staging!.ReadHandleAttributesAsync(t), token));
+                    if (handleVersion != await Stat(d.Source, temp, token)) throw new IOException("临时上传路径已被替换，未提交");
+                    await checkInput(token); await CheckRemote(d, target, token); token.ThrowIfCancellationRequested(); Available(d);
+                    await staging!.DisposeAsync(); staging = null;
                 }
-                catch (TimeoutException) { d.Source.Dispose(); throw; }
-                catch (OperationCanceledException) { d.Source.Dispose(); throw; }
-                catch (SftpException e) when (e is not SftpPathNotFoundException) { throw new IOException("服务器不能设置临时文件的权限（" + e.Message + "），不能保证覆盖后保留原文件的权限，未覆盖", e); }
-                var modeSet = await Stat(d.Source, temp, token);
-                if (modeSet == null || modeSet.Mode != target.Stamp.Mode) throw new IOException("服务器未保留目标权限，未提交覆盖");
-                // Nothing but the mode changed since the content was checked.
-                if (modeSet with { Mode = pathChecked.Mode } != pathChecked) throw new IOException("临时上传路径已被替换，未提交");
-                pathChecked = modeSet; pathCreated = modeSet;
+                catch (SftpException e) when (d.Source.PathStampWhenHandleFails && e is not SftpPathNotFoundException) { byPath = true; }
             }
-            else if (target.Stamp != null)
+            if (byPath)
             {
-                var temporaryStamp = RemoteStamp.From(await Metadata(t => staging!.ReadHandleAttributesAsync(t), token));
-                if (temporaryStamp == null || temporaryStamp.User != target.Stamp.User || temporaryStamp.Group != target.Stamp.Group) throw new IOException("无法保留旧目标的所有者或组，未提交覆盖");
-                try { await Metadata(async t => { await staging!.SetHandlePermissionsAsync(short.Parse(Convert.ToString((int)target.Stamp.Mode, 8), System.Globalization.CultureInfo.InvariantCulture), t); return true; }, token); }
-                catch (TimeoutException) { d.Source.Dispose(); throw; }
-                catch (OperationCanceledException) { d.Source.Dispose(); throw; }
-                if ((await Metadata(t => staging!.ReadHandleAttributesAsync(t), token)).PermissionBits != target.Stamp.Mode) throw new IOException("服务器未保留目标权限，未提交覆盖");
+                async Task<T> Step<T>(string what, Func<Task<T>> action)
+                {
+                    try { return await action(); }
+                    catch (SftpException e) { throw new IOException(what + "失败（服务器说：" + SshTrace.Plain(e.Message, 200) + "），未提交", e); }
+                }
+                if (staging != null) { await Step("关闭临时文件", async () => { await staging.DisposeAsync(); return true; }); staging = null; }
+                var stamp = await Step("读取临时文件的属性", () => Stat(d.Source, temp, token));
+                if (stamp == null) throw new IOException("写完的临时文件在服务器上找不到，未提交");
+                if (stamp is not { Regular: true, Link: false } || stamp.Length != copied.Bytes) throw new IOException("临时上传文件不完整或已被替换，未提交");
+                if (copied.Hash != hash || await Step("读回临时文件做校验", () => HashRemote(d.Source, temp, token, length)) != copied.Hash) throw new IOException("上传内容校验失败，未提交目标");
+                if (target.Stamp != null)
+                {
+                    if (stamp.User != target.Stamp.User || stamp.Group != target.Stamp.Group) throw new IOException("无法保留旧目标的所有者或组，未提交覆盖");
+                    short mode = short.Parse(Convert.ToString((int)target.Stamp.Mode, 8), System.Globalization.CultureInfo.InvariantCulture);
+                    try { await Step("设置临时文件的权限", () => Metadata(t => Task.Run(() => { d.Source.Client.ChangePermissions(temp, mode); return true; }, t), token)); }
+                    catch (TimeoutException) { d.Source.Dispose(); throw; }
+                    catch (OperationCanceledException) { d.Source.Dispose(); throw; }
+                    var modeSet = await Step("读取临时文件的属性", () => Stat(d.Source, temp, token));
+                    if (modeSet == null || modeSet.Mode != target.Stamp.Mode) throw new IOException("服务器未保留目标权限，未提交覆盖");
+                    // Nothing but the mode changed since the content was checked.
+                    if (modeSet with { Mode = stamp.Mode } != stamp) throw new IOException("临时上传路径已被替换，未提交");
+                    stamp = modeSet;
+                }
+                if (await Step("读取临时文件的属性", () => Stat(d.Source, temp, token)) != stamp) throw new IOException("临时上传路径已被替换，未提交");
+                await checkInput(token); await CheckRemote(d, target, token); token.ThrowIfCancellationRequested(); Available(d);
             }
-            RemoteStamp? handleVersion;
-            try { handleVersion = RemoteStamp.From(await Metadata(t => staging!.ReadHandleAttributesAsync(t), token)); }
-            catch (SftpException) when (pathChecked != null) { handleVersion = null; }
-            var pathNow = await Stat(d.Source, temp, token);
-            if (handleVersion != null ? handleVersion != pathNow
-                : pathNow != pathChecked || pathNow is not { Regular: true, Link: false } || pathNow.Length != copied.Bytes)
-                throw new IOException("临时上传路径已被替换，未提交");
-            await checkInput(token); await CheckRemote(d, target, token); token.ThrowIfCancellationRequested(); Available(d);
-            await staging!.DisposeAsync(); staging = null;
             progress.Report(new(copied.Bytes, length, "提交中")); committing = true;
             using var commit = new CancellationTokenSource(options.MetadataTimeout);
             try
             {
                 await d.Source.Client.RenameRawAsync(temp, target.Path, target.Stamp != null, commit.Token);
             }
-            catch (SftpException e) { committing = false; throw new IOException("服务器明确拒绝提交，未删除旧目标；不会以删除再改名回退", e); }
+            catch (SftpException e) { committing = false; throw new IOException(byPath ? "服务器明确拒绝提交（" + SshTrace.Plain(e.Message, 200) + "），未删除旧目标；不会以删除再改名回退" : "服务器明确拒绝提交，未删除旧目标；不会以删除再改名回退", e); }
             catch (Exception e) { try { d.Source.Dispose(); } catch { } throw new CommitUncertainException("提交回执未确认；原来源已停止文件操作，请核对目标与临时文件，不能当作成功或自动重试", e); }
             created = false;
         }
         finally { if (staging != null) { try { await staging.DisposeAsync(); } catch { } } if (created && !committing) { using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(5)); try { await CheckDirectory(d, cleanup.Token); await d.Source.Client.RemoveRawAsync(temp, cleanup.Token); } catch (Exception e) { throw new IOException("未提交目标；临时上传项清理未确认：" + temp, e); } } }
+    }
+    /// <summary>Whether the server says what this open file is (FSTAT); only its refusal counts as no.</summary>
+    async Task<bool> HandleAnswers(SftpFileStream open, CancellationToken token)
+    {
+        try { await Metadata(t => open.ReadHandleAttributesAsync(t), token); return true; }
+        catch (SftpException e) when (e is not SftpPathNotFoundException) { return false; }
     }
     public async Task DownloadAsync(DownloadPlan plan, IProgress<TransferProgress> progress, CancellationToken ct)
     {

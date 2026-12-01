@@ -266,7 +266,8 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
         }
         if (ShowOpened() is { } opened) return opened;
         if (desk.Editors.Count() >= MaxEditors) throw new IOException($"最多同时打开 {MaxEditors} 个文件，请先关闭已保存的文件");
-        var document = await actions.OpenTextAsync(node, lifetime.Token);
+        if (RootWaits()) return null;
+        var document = rootOn ? await RootOpenTextAsync(node) : await actions.OpenTextAsync(node, lifetime.Token);
         if (disposed != 0) return null;
         // Linked, or no longer, while it was read.
         if (!ReferenceEquals(desk, Desk) && desk.disposed != 0) desk = Desk;
@@ -790,14 +791,16 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
         path.Any(char.IsControl) ? null :
         PlainPath().IsMatch(path) ? $"cd {path}\r" : "cd -- '" + path.Replace("'", "'\\''") + "'\r";
 
-    async Task WriteTerminalAsync(TerminalTabViewModel tab, string text, string purpose, bool byUser)
+    /// <summary>Whether it was written; a failure is said in the status.</summary>
+    async Task<bool> WriteTerminalAsync(TerminalTabViewModel tab, string text, string purpose, bool byUser)
     {
-        try { await tab.WriteAsync(text, byUser, ReferenceEquals(tab, firstTerminal) ? firstTerminalLifetime.Token : lifetime.Token); }
-        catch (OperationCanceledException) { }
+        try { await tab.WriteAsync(text, byUser, ReferenceEquals(tab, firstTerminal) ? firstTerminalLifetime.Token : lifetime.Token); return true; }
+        catch (OperationCanceledException) { return false; }
         catch (Exception e)
         {
             // Fire-and-forget writer: report every failure instead of losing it as an unobserved task.
             Dispatcher.UIThread.Post(() => { if (disposed == 0) Status = purpose + "未能写入终端：" + e.GetType().Name + " " + Short(e.Message); });
+            return false;
         }
     }
 
@@ -849,10 +852,12 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
             // an operation whose answer did not come. The tree no longer changes, and the user is to know why.
             if (disposed == 0 && !transportEnded && session?.IsConnected != false && ReferenceEquals(actions?.Source, source))
                 FileNotice = "文件通道已停止，文件列表不再更新。如果是刚才的文件操作没有得到服务器的确认，请核对它的结果；还要操作文件时，请从控制器重新打开会话。";
+            if (ReferenceEquals(actions?.Source, source)) EndRoot();
         }));
         actions = new FileActions(source, queue!, interaction, list, path => Dispatcher.UIThread.Post(() => _ = ReloadDirectoryAsync(path)), Title, session) { Commands = commands };
         actions.Queued += (id, kind) => Transfers?.Register(id, kind);
         Raise(nameof(HasFiles));
+        Raise(nameof(CanRootMode));
         Raise(nameof(OffersLink));
     }
 
@@ -872,10 +877,12 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
             rootPath = home;
             top = await list(home, false, ct);
         }
+        // Root mode began or ended meanwhile: a later load shows the tree.
+        if (!ReferenceEquals(list, lister)) return;
         rootListing = top;
         rootRevealed.Clear();
         FileRoots.Clear();
-        foreach (var entry in FileNodeViewModel.Arrange(top)) FileRoots.Add(new FileNodeViewModel(entry, list, lifetime.Token));
+        foreach (var entry in FileNodeViewModel.Arrange(top)) FileRoots.Add(new FileNodeViewModel(entry, Following, lifetime.Token));
         SelectNothing();
         SetPath(home);
         if (home == rootPath) return;
@@ -932,7 +939,9 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
             if (path.TrimEnd('/') == rootPath.TrimEnd('/'))
             {
                 var list = lister;
-                rootListing = await list(rootPath, true, lifetime.Token);
+                var listed = await list(rootPath, true, lifetime.Token);
+                if (!ReferenceEquals(list, lister)) return;
+                rootListing = listed;
                 KeepSelection();
                 FillRoots(list);
             }
@@ -1005,7 +1014,12 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
     /// <summary>Hidden names that are shown nevertheless, because the user went there.</summary>
     readonly HashSet<string> rootRevealed = new(StringComparer.Ordinal);
 
-    void FillRoots(DirectoryLister list) => FileNodeViewModel.Merge(FileRoots, rootListing!, e => new FileNodeViewModel(e, list, lifetime.Token), rootRevealed);
+    void FillRoots(DirectoryLister list) => FileNodeViewModel.Merge(FileRoots, rootListing!, e => new FileNodeViewModel(e, Following, lifetime.Token), rootRevealed);
+
+    DirectoryLister? following;
+    /// <summary>What the rows of the tree list with: whatever lists now ("root 模式" changes it), never the one that was
+    /// current when a row was made.</summary>
+    DirectoryLister Following => following ??= (path, refresh, ct) => (lister ?? throw new IOException("文件通道不可用"))(path, refresh, ct);
 
     /// <summary>True when the name is shown now.</summary>
     bool RevealRoot(string name)
@@ -1124,6 +1138,7 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
         Find.Close();
         if (session != null) session.Faulted -= OnTransportFault;
         EndRecordings();
+        EndRoot();
         foreach (var tab in CenterTabs) tab.Dispose();
         CenterTabs.Clear();
         Terminals.Clear();

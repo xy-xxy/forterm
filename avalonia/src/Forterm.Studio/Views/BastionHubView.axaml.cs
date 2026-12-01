@@ -11,11 +11,12 @@ public sealed partial class BastionHubView : UserControl
     public BastionHubView()
     {
         AvaloniaXamlLoader.Load(this);
-        // Double-click a machine (not its buttons or its account choice) to open its terminal, as in the library.
+        // Double-click a machine (not its buttons or its account choice) to open its terminal, as in the library, or a
+        // Windows machine's remote desktop.
         this.FindControl<ListBox>("Assets")!.DoubleTapped += (_, e) =>
         {
             if (IsOnControl(e.Source)) return;
-            if (e.Source is Control { DataContext: BastionAssetRow row } && row.SshCommand.CanExecute(null)) row.SshCommand.Execute(null);
+            if (e.Source is Control { DataContext: BastionAssetRow row } && row.OpenCommand.CanExecute(null)) row.OpenCommand.Execute(null);
         };
         // Double-click an account that is not logged in to log in.
         this.FindControl<ListBox>("Accounts")!.DoubleTapped += (_, e) =>

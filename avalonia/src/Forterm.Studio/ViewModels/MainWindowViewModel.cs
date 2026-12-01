@@ -246,7 +246,8 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
     /// ended: the rest (a file channel that a bastion leaves unanswered on a terminal route) goes on in the session.</summary>
     internal async Task<string> OpenBastionTicketAsync(Services.Bastion.FortTicket ticket, bool files, string title)
     {
-        string host = ticket.Host.Contains(':') ? "[" + ticket.Host + "]" : ticket.Host;
+        // An IPv6 address in brackets once (Uri.Host of the portal already has them).
+        string host = ticket.Host.Contains(':') && !ticket.Host.StartsWith('[') ? "[" + ticket.Host + "]" : ticket.Host;
         string url = (files ? "sftp" : "ssh") + "://" + ticket.Sid + ":''@" + host + ":" + ticket.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var plan = LaunchPlan.Parse(files ? ["--entry=xftp", "-newtab", title, "-url", url] : ["--entry=xshell", "-newtab", title, "-url", url]);
         if (plan.Error.Length > 0 || plan.Connection == null) throw new Services.Bastion.FortPortalException("堡垒机给出的会话无法打开：" + plan.Error);

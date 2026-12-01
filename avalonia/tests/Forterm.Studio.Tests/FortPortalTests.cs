@@ -18,6 +18,8 @@ public sealed class FortPortalTests
 
     static FortPortal Portal(LoopbackFixture fort, string? pin = "") => new(new Uri($"https://127.0.0.1:{fort.Port}/fort/login"), pin == "" ? fort.Fingerprint : pin);
 
+    static List<string> Strings(LoopbackFixture fort, string name) => fort.Stats().GetProperty(name).EnumerateArray().Select(c => c.GetString()!).ToList();
+
     static List<string> Calls(LoopbackFixture fort) => fort.Stats().GetProperty("calls").EnumerateArray().Select(c => c.GetString()!).ToList();
 
     [Fact]
@@ -30,6 +32,8 @@ public sealed class FortPortalTests
         await portal.LoginAsync(Tenant, User, Password, _ => { callsWhenAsked = Calls(fort); return Task.FromResult<string?>(Now()); }, ct.Token);
         // The code is asked once the portal was told to expect it, as on the page.
         Assert.Equal("POST login/get_code", callsWhenAsked!.Last());
+        Assert.Equal(["34"], Strings(fort, "codes"));
+        Assert.Equal(["34"], Strings(fort, "loginMethods"));
         Assert.Equal(2222, portal.SshPort);
         Assert.Equal("127.0.0.1", portal.Host);
         Assert.True(portal.IsSignedIn);
@@ -157,7 +161,6 @@ public sealed class FortPortalTests
     [Theory]
     [InlineData("password", "登录失败：用户名或密码错误", 0)]
     [InlineData("tenant", "租户名称不对", 0)]
-    [InlineData("method", "不提供“用户名+密码+手机APP动态口令”登录", 0)]
     [InlineData("change-password", "要求先修改密码", 1)]
     [InlineData("admin-ip", "没有让这次登录继续：不允许从这个地址登录", 1)]
     [InlineData("session-warn", "其他登录会话", 1)]
@@ -171,6 +174,35 @@ public sealed class FortPortalTests
         Assert.False(portal.IsSignedIn);
         Assert.Equal(logouts, fort.Stats().GetProperty("logouts").GetInt32());
         Assert.DoesNotContain("POST login/setReload2", Calls(fort));
+    }
+
+    /// <summary>The code is not needed (user, 2026-11-30): left empty, the login goes on with user name and password alone
+    /// (method 2) where the tenant offers it, telling the portal of that method first, as the page does when it is chosen; a
+    /// tenant that offers only that is never asked for a code; one that offers only the code says so; one that offers
+    /// neither names what it does offer.</summary>
+    [Theory]
+    [InlineData("2,34", "", "34,2", "2", null)]
+    [InlineData("2", null, "2", "2", null)]
+    [InlineData("", null, "2", "2", null)]
+    [InlineData("34", "", "34", "", "这个租户要求手机APP动态口令")]
+    [InlineData("8", null, "", "", "不提供“用户名+密码”或“用户名+密码+手机APP动态口令”登录；可用的是：LDAP")]
+    public async Task TheCodeCanBeLeftOut(string offered, string? typed, string codes, string methods, string? refused)
+    {
+        using var fort = LoopbackFixture.Fort(new Dictionary<string, string> { ["FORT_METHODS"] = offered });
+        using var portal = Portal(fort);
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        int asked = 0;
+        Task<string?> Typed(CancellationToken _) { asked++; return Task.FromResult(typed); }
+        if (refused == null)
+        {
+            await portal.LoginAsync(Tenant, User, Password, Typed, ct.Token);
+            Assert.True(portal.IsSignedIn);
+            Assert.NotEmpty((await portal.ListAsync("", 1, 10, ct.Token)).Assets);
+        }
+        else Assert.Contains(refused, (await Assert.ThrowsAsync<FortPortalException>(() => portal.LoginAsync(Tenant, User, Password, Typed, ct.Token))).Message);
+        Assert.Equal(typed == null ? 0 : 1, asked);
+        Assert.Equal(codes.Split(',', StringSplitOptions.RemoveEmptyEntries), Strings(fort, "codes"));
+        Assert.Equal(methods.Split(',', StringSplitOptions.RemoveEmptyEntries), Strings(fort, "loginMethods"));
     }
 
     [Fact]

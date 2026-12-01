@@ -98,8 +98,10 @@ public sealed partial class WorkspaceViewModel
     /// <summary>Which session is in front, or whether the one showing these files can have a terminal, has changed.</summary>
     void RaiseDesk()
     {
-        if (IsLinked) Raise(nameof(CanUseTerminalFromFiles));
+        if (IsLinked) { Raise(nameof(CanUseTerminalFromFiles)); Raise(nameof(CanRootMode)); }
         linked?.Raise(nameof(CanUseTerminalFromFiles));
+        linked?.Raise(nameof(CanRootMode));
+        Raise(nameof(CanRootMode));
     }
 
     /// <summary>An editor of this file that is open anywhere in the window, where it is shown first.</summary>

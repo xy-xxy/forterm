@@ -60,7 +60,7 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
         LoginCommand = new RelayCommand(() =>
         {
             if (selected is not { } a || this.logIn == null) return;
-            if (a.TenantName.Length == 0 || !a.PortalUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) { Error = "登录堡垒机需要 https:// 门户地址和租户名称，请先编辑账户"; return; }
+            if (a.Username.Length == 0 || !a.PortalUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) { Error = "登录堡垒机需要 https:// 门户地址和用户名，请先编辑账户"; return; }
             this.logIn(a);
         });
         ToggleRevealCommand = new RelayCommand(() => { Reveal = !Reveal; Tick(); });

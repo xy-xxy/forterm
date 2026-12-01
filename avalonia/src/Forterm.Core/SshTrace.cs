@@ -381,6 +381,8 @@ public static class SshErrors
 
     /// <summary>What the server itself wrote about an error (a subsystem it ended), cleaned of control and format
     /// characters and bounded; "" when nothing. Its text: to be shown where it is seen, never put into a report.</summary>
+    /// <summary>Text a server chose, for where it is seen: control and format characters dropped, at most <paramref name="most"/> characters.</summary>
+    public static string Clean(string? text, int most = 300) => SshTrace.Plain(text, most);
     public static string Said(Exception error) => error is Renci.SshNet.SshSubsystemEndedException { ServerText.Length: > 0 } ended ? SshTrace.Plain(ended.ServerText, 300) : "";
 
     public static string Explain(Exception error) => error switch

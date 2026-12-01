@@ -21,6 +21,12 @@ public sealed class FortCryptoTests
     {
         // base64("123456") = "MTIzNDU2" → every third followed by the one before → "MTIzINDUD2" → reversed.
         Assert.Equal("2DUDNIzITM", FortCrypto.Encode64("123456"));
+        // Vectors of the script's own encode64() (run on the portal's snmpEncode.js): a character outside the BMP is two
+        // UTF-16 units, each encoded as three bytes.
+        Assert.Equal("=A=Ad9v9mc", FortCrypto.Encode64("root"));
+        Assert.Equal("===gpbp1ZGZhFxFc9y92Y", FortCrypto.Encode64("corp\\admin"));
+        Assert.Equal("==eAeAbib7C9Ca7", FortCrypto.Encode64("\U0001F600x"));
+        Assert.Equal("B6C65%2BG%2Ba5", FortCrypto.Encode64("密码"));
         Assert.Equal(10, FortCrypto.Encode64("654321").Length);
         // A "+" of base64 is written as %2B: ">>>" is "Pj4+".
         Assert.Contains("%2B", FortCrypto.Encode64(">>>"));

@@ -21,6 +21,9 @@ public sealed class DialogInteraction(Func<Window?> owner) : IStudioInteraction
     public Task<bool> ConfirmAsync(string title, string message, string confirmText, bool danger) =>
         Dispatcher.UIThread.InvokeAsync(() => SimpleDialog.ConfirmAsync(owner(), title, message, confirmText, danger));
 
+    public Task<FolderUploadChoice?> ChooseFolderUploadAsync(FolderUploadQuestion question) =>
+        Dispatcher.UIThread.InvokeAsync(() => SimpleDialog.ChooseFolderUploadAsync(owner(), question));
+
     public Task<string?> PromptTextAsync(string title, string label, string initial) =>
         Dispatcher.UIThread.InvokeAsync(() => SimpleDialog.PromptAsync(owner(), title, label, initial));
 
@@ -91,6 +94,45 @@ public sealed class DialogInteraction(Func<Window?> owner) : IStudioInteraction
         if (owner() is { } window && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http")
             await window.Launcher.LaunchUriAsync(uri);
     });
+
+    public string? DesktopClientMissing()
+    {
+        if (!OperatingSystem.IsWindows()) return "远程桌面要交给堡垒机的客户端（IsompSSO）打开，只能在 Windows 上用";
+        // What its isomp.reg / isomp.bat register: isomp\shell\open\command → "…\sso.exe" "%1".
+        try
+        {
+            using var command = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(@"isomp\shell\open\command");
+            if (command?.GetValue("") is string { Length: > 0 }) return null;
+        }
+        catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { }
+        return "这台电脑上没有装堡垒机的客户端（IsompSSO，堡垒机网页上可以下载），远程桌面要交给它打开";
+    }
+
+    public Task<string?> StartDesktopClientAsync(string address) => Dispatcher.UIThread.InvokeAsync<string?>(() =>
+    {
+        // Only what FortDesktop.ClientAddress makes: isomp:// and Base64. System.Uri would lower-case it as a host.
+        if (!System.Text.RegularExpressions.Regex.IsMatch(address, @"^isomp://[A-Za-z0-9+/=]{1,4096}\z")) return "地址不是 isomp://";
+        try
+        {
+            using var started = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(address) { UseShellExecute = true });
+            return null;
+        }
+        // Never the exception's own message: it names the file it started, i.e. the address with the one-time sid in it.
+        catch (System.ComponentModel.Win32Exception e) { return $"{new System.ComponentModel.Win32Exception(e.NativeErrorCode).Message}（错误 {e.NativeErrorCode}）"; }
+        catch (Exception e) when (e is InvalidOperationException or PlatformNotSupportedException) { return "系统没有打开它"; }
+    }).GetTask();
+
+    public string ScreenSize()
+    {
+        // As the page's window.screen: the screen of the window in front, in device-independent pixels.
+        if (Dispatcher.UIThread.CheckAccess() && owner() is { } window && (window.Screens.ScreenFromWindow(window) ?? window.Screens.Primary) is { } screen)
+        {
+            var size = screen.Bounds.Size.ToSize(screen.Scaling);
+            int width = (int)Math.Round(size.Width), height = (int)Math.Round(size.Height);
+            if (width is > 0 and < 100000 && height is > 0 and < 100000) return $"{width}*{height}";
+        }
+        return "1920*1080";
+    }
 
     public void ShowAccounts(AccountsViewModel accounts) => Dispatcher.UIThread.Post(() =>
     {

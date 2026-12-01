@@ -6,9 +6,40 @@ the password, the app code, the cookies of the session, the access token after l
 
 Prints one JSON line {"port", "fingerprint"} and then answers commands on stdin: "stats", "stop".
 Environment: FORT_SSH_PORT (what get_sshd_port answers), FORT_SID (the sid it hands out), FORT_FAIL (a failure to show:
-"password", "tenant", "method", "change-password", "no-sso", "session-warn" (isWarn "msg"), "admin-ip" (fortAdminIp in the
-login answer), "no-pass" (is_no_pass true for the preset accounts, whose password then has to be sent)).
+"password", "tenant", "change-password", "no-sso", "session-warn" (isWarn "msg"), "admin-ip" (fortAdminIp in the
+login answer), "no-pass" (is_no_pass true for the preset accounts, whose password then has to be sent)); FORT_METHODS (the login
+methods the tenant offers, "2,34" when not set: 2 user name and password, 34 with the phone app's code; "" offers none, which
+the page takes as 2 alone). Every get_code is recorded in "codes", every do_login's method in "loginMethods".
 As the recorded portal does, the session cookie changes with the login; calls with the old one are sent to the login page.
+
+FORT_TENANTLESS=1 is the other version of the portal (recorded 2026-11-30), whose login page has no tenant: rd1/rd2 and the
+access token go in headers (and nothing at all with login/abc, whose haref is encode64), login/getUserCode tells how the
+user logs in (FORT_AUTH_CODE, "2-" when not set: user name and SM3 of the password; FORT_MODE2 its mode2Code), do_login
+takes exactly loginRandom, username, pwd, flag=2, codeInclude= right after a login/abc, a refused login is followed by
+setSeesionPwd, isWarn gets the login's own fields, FORT_CODE_INCLUDE puts a second step into the answer and
+FORT_CODE_INCLUDE1=2 the page's password checks (FORT_POLICY: JSON of fortPasswordStrategy; the list of passwords that are
+too simple is served as trust/js/common/mapUtil.js, FORT_NO_WEAK_LIST=1 leaves it out), equipment/get_super_ip answers
+FORT_VIP ("127.0.0.1"), get_sso_cmd/get_sso_ftp take the fields in the page's order with the account encoded and vip, and
+set_double_approval_sid comes without an action token. More FORT_FAIL values there: "cluster" (a cluster that sends the
+page elsewhere), "svs" (SVSInit fail), "no-usercode" (login/getUserCode is not there), "weak" (the synthetic password is in
+the list of passwords that are too simple), "empty-error" (a session handed out with an empty errorMessage), "cluster-error"
+(cluster_start_and_mode fails), "usercode-redirect" (getUserCode sends to the login page), "no-error-list" (a login answer
+without errorList), "code-object" (codeInclude is an object), "array-answer" (list_sso answers []). Every asset has a third account "corp/admin" there, and
+fortAccounts is "id|:|name|;|id|:|name" as that version sends it. In both versions a session for an account that is not one
+of the resource's is answered without fortSsoVoQuery (the page then says "协议代理异常"), recorded in "strangers".
+
+FORT_WINDOWS=1 adds three Windows machines at the top of the list (type 1000000000024, protocols RDP and FTP, client "rdp", as recorded 2026-12-01)
+with the accounts Administrator, $user, corp/admin, $aduser, $user(local) and $anonymous (the first two only with a tenant). The tenantless version then answers their
+remote desktop as its page asks for it: sso/get_rdp_version (FORT_RDP_VERSION, "1"), rdp_port in get_sshd_port
+(FORT_RDP_PORT, "12025"; "none" leaves it out), resource/select_resource (fortRdpCode FORT_RDP_CODE, 3; "null" or "missing"),
+resource/get_saved_rdp, and sso/get_sso_graphic, which checks the calls since the machine's clients were asked in the page's
+order and the fields of getSsoVncData (after a question: $user, $user(local), or is_no_pass true) or of getSsoGraphicData
+(without one; its codes are those of the machine's own fortRdpCode). FORT_NO_PASS_VALUE is the JSON of is_no_pass's
+isNoPass (true when FAIL is "no-pass", else false; the page asks the password where 1 == it), FORT_LOGIN_METHOD its
+userLoginMethod ("0"; $aduser goes on without a question only after an AD login: "8-…", "128-8…", "128-x-8"). Recorded in
+"rdpVersions", "rdpCodes" and "desktops". More FORT_FAIL values: "no-rdp" (the machine offers
+no RDP), "rdp-protocol" (the session's protocol is SSH), "rdp-target" (its address has a space), "saved-rdp"
+(get_saved_rdp does not succeed).
 """
 import base64, datetime, hashlib, hmac, http.server, json, os, secrets, ssl, struct, sys, tempfile, threading, time, urllib.parse
 from cryptography import x509
@@ -21,14 +52,69 @@ SEED = base64.b32decode('JBSWY3DPEHPK3PXP')  # the authenticator seed of the syn
 TARGET_USER, TARGET_PASSWORD = 'root', 'synthetic-target'
 FAIL = os.getenv('FORT_FAIL', '')
 SID = os.getenv('FORT_SID', '0f8fad5b-d9cb-469f-a165-70867728950e')
+OFFERED = [m for m in os.getenv('FORT_METHODS', '2,34').split(',') if m]
+TENANTLESS = os.getenv('FORT_TENANTLESS') == '1'
+AUTH_CODE = os.getenv('FORT_AUTH_CODE', '2-')
+VIP = os.getenv('FORT_VIP', '127.0.0.1')
+POLICY = json.loads(os.getenv('FORT_POLICY') or '{"fortPasswordLengthMin": 8, "fortPasswordLengthMax": 32, "fortDigitalLength": "1", "fortLowercaseLetterLength": "1", "fortCapitalLetterLength": "0", "fortSpecialCharactersLength": "1", "fortConsecutiveNum": "3"}')
+# The page's list of passwords that are too simple, as mapUtil.js has it (FORT_FAIL=weak puts the synthetic password in).
+WEAK_LIST = ('function Map(){}function getPassword(u){var t=u.replace(/;:;/g,"aaaaa").replace(/;ooo;/g,"abcde").replace(/@/g,";:;").replace(/.com/g,";ooo;"),u=new Map;return '
+             + ('u.put("synthetic-password",""),' if FAIL == 'weak' else '') + 'u.put("Weak;:;2024",""),u.put("mail;ooo;",""),u.put("q\\u0041z",""),u.get(t)}\nfunction other(){u.put("outside","")}')
+
+NAMES = {'2': '2-用户名+密码(默认方式)', '34': '34-用户名+密码+手机APP动态口令', '8': '8-LDAP'}
 lock = threading.Lock()
-stats = {'calls': [], 'unsigned': [], 'badSignature': [], 'badToken': [], 'logins': 0, 'logouts': 0, 'registered': [], 'targets': [], 'userAgents': [], 'noPass': []}
-session = {'cookie': None, 'logged': False, 'access': None, 'action': None}
+stats = {'codes': [], 'loginMethods': [], 'calls': [], 'unsigned': [], 'badSignature': [], 'badToken': [], 'logins': 0, 'logouts': 0, 'registered': [], 'targets': [], 'userAgents': [], 'noPass': [], 'userCodes': [], 'credentials': [], 'strangers': [],
+         'rdpVersions': 0, 'rdpCodes': [], 'desktops': []}
+session = {'cookie': None, 'logged': False, 'access': None, 'action': None, 'form': None}
 ASSETS = [
     {'fortResourceId': 'res%021d' % i, 'fortResourceName': f'synthetic-{i:02d}', 'fortResourceIp': f'192.0.2.{i}', 'fortResourceIps': '',
      'fortResourceTypeName': 'Linux', 'fortResourceTypeId': '1000000000076', 'fortAccounts': f'acc{i:021d}:root|usr{i:021d}:$user',
      'fortProtocolClient': None, 'fortOperationsProtocol': None, 'fortResourceState': '1', 'fortTargetCode': '22'}
     for i in range(1, 24)]
+if TENANTLESS:
+    # This version's page splits the accounts at "|;|" and each at "|:|" (sso-list.js createContentSelect).
+    for i, a in enumerate(ASSETS, 1): a['fortAccounts'] = f'acc{i:021d}|:|root|;|usr{i:021d}|:|$user|;|dom{i:021d}|:|corp/admin'
+    PRESET = {'acc': 'root', 'dom': 'corp\\admin'}
+WINDOWS = '1000000000024'
+TYPED = ('$user', '$user(local)', '$anonymous')
+if os.getenv('FORT_WINDOWS') == '1':
+    for i in range(31, 34):
+        names = [('acc', 'Administrator'), ('usr', '$user'), ('dom', 'corp/admin'), ('ads', '$aduser'), ('loc', '$user(local)'), ('ano', '$anonymous')]
+        accounts = ('|;|'.join(f'{k}{i:021d}|:|{n}' for k, n in names) if TENANTLESS else '|'.join(f'{k}{i:021d}:{n}' for k, n in names[:2]))
+        ASSETS.insert(i - 31, {'fortResourceId': 'win%021d' % i, 'fortResourceName': f'synthetic-win-{i}', 'fortResourceIp': f'192.0.2.{i}', 'fortResourceIps': '',
+                       'fortResourceTypeName': 'Windows', 'fortResourceTypeId': WINDOWS, 'fortAccounts': accounts,
+                       'fortProtocolClient': None, 'fortOperationsProtocol': None, 'fortResourceState': '1', 'fortTargetCode': '3389'})
+RDP_CODES = {'3': ['11-剪贴板上行', '12-剪贴板下行', '13-磁盘映射'], '0': []}
+NO_PASS = json.loads(os.environ['FORT_NO_PASS_VALUE']) if os.getenv('FORT_NO_PASS_VALUE') else FAIL == 'no-pass'
+LOGIN_METHOD = os.getenv('FORT_LOGIN_METHOD', '0')
+
+def machine_code():
+    """The machine's fortRdpCode as the page's getRdpCode makes it (null and missing are "0")."""
+    code = os.getenv('FORT_RDP_CODE', '3')
+    return '0' if code in ('null', 'missing') else code
+
+def one_equals(value):
+    """JavaScript's 1 == value for what is_no_pass may answer."""
+    if isinstance(value, bool): return value
+    if isinstance(value, (int, float)): return value == 1
+    if isinstance(value, str):
+        try: return float(value.strip() or '0') == 1
+        except ValueError: return False
+    return False
+
+def ad_login():
+    way = LOGIN_METHOD.split('-')
+    return way[0] == '8' or (way[0] == '128' and '8' in way[1:3])
+
+def accounts_of(resource):
+    text = resource['fortAccounts']
+    return dict(a.split('|:|', 1) for a in text.split('|;|')) if TENANTLESS else dict(a.split(':', 1) for a in text.split('|'))
+
+def account_ids(resource): return list(accounts_of(resource))
+
+def page_fill(name):
+    """What the page puts into its question for a preset account: first "\\" made "/", then first "/" made "\\"."""
+    return name.replace('\\', '/', 1).replace('/', '\\', 1)
 
 # The portal's own script (myajax.js): two digits → four characters, then three moves.
 ROWS = ['ab', 'ef', 'cd', 'gh', 'kl', 'ij', 'mn', 'qr', 'op', 'st']
@@ -100,7 +186,10 @@ class Portal(http.server.BaseHTTPRequestHandler):
         return jar.get('FORTSESSIONID')
 
     def signed(self, query):
-        rd1, rd2 = query.get('rd1', [''])[0], query.get('rd2', [''])[0]
+        """rd1/rd2 of the address (pages, and every call of the tenant portal)."""
+        return self.valid(query.get('rd1', [''])[0], query.get('rd2', [''])[0])
+
+    def valid(self, rd1, rd2):
         d1, d2 = unsign(rd1), unsign(rd2)
         if d1 is None or d2 is None: return False
         now = str(int(time.time() * 1000))[2:10]
@@ -112,8 +201,11 @@ class Portal(http.server.BaseHTTPRequestHandler):
         if u.path == '/fort/login':
             sid = secrets.token_hex(16)
             with lock: session.update(cookie=sid, logged=False, access=None, action=None)
-            return self.send(200, '<html><body><form><input type="hidden" id="r" value="4711"/><input id="tenantName"/></form></body></html>', 'text/html;charset=UTF-8',
+            tenant = '' if TENANTLESS else '<input id="tenantName"/>'
+            return self.send(200, f'<html><body><form><input type="hidden" id="r" value="4711"/>{tenant}</form></body></html>', 'text/html;charset=UTF-8',
                              {'Set-Cookie': f'FORTSESSIONID={sid}; Path=/fort; HttpOnly'})
+        if u.path == '/fort/trust/js/common/mapUtil.js' and TENANTLESS and os.getenv('FORT_NO_WEAK_LIST') != '1':
+            return self.send(200, WEAK_LIST, 'application/javascript')
         if self.cookie() != session['cookie']: return self.send(302, '', headers={'Location': '/fort/login'})
         if u.path == '/fort/': return self.send(200, '<html><frameset></frameset></html>', 'text/html;charset=UTF-8')
         if u.path == '/fort/operation/sso/sso':
@@ -134,15 +226,27 @@ class Portal(http.server.BaseHTTPRequestHandler):
         with lock: stats['calls'].append('POST ' + path)
         if self.cookie() != session['cookie'] or session['cookie'] is None: return self.send(302, '', headers={'Location': '/fort/login'})
         if path == 'login/abc':
-            ok = len(form.get('abc', '')) == 8 and form.get('r') == '4711' and base64.b64decode(form.get('haref', '')).decode().endswith('/fort/')
-            if 'rd1' in q: ok = False
+            if TENANTLESS:
+                # The page's own wrapper leaves login/abc alone: no token, no signature; its address goes through encode64.
+                ok = len(form.get('abc', '')) == 8 and form.get('r') == '4711' and decode64(form.get('haref', '')).endswith('/fort/')
+                if 'rd1' in q or any(h in self.headers for h in ('rd1', 'rd2', 'access_token')): ok = False
+            else:
+                ok = len(form.get('abc', '')) == 8 and form.get('r') == '4711' and base64.b64decode(form.get('haref', '')).decode().endswith('/fort/')
+                if 'rd1' in q: ok = False
+            # The page does not look at the answer; a wrong one is recorded for the tests to see.
+            if not ok:
+                with lock: stats['badSignature'].append(path)
             return self.json({} if ok else {'errorMessage': 'abc'})
-        if not self.signed(q): return self.bad_signature(path)
+        if TENANTLESS:
+            # Signed in the headers, never in the address.
+            if 'rd1' in q or 'rd2' in q or not self.valid(self.headers.get('rd1', ''), self.headers.get('rd2', '')): return self.bad_signature(path)
+        elif not self.signed(q): return self.bad_signature(path)
         if self.headers.get('X-Requested-With') != 'XMLHttpRequest':
             with lock: stats['unsigned'].append(path)
         if session['logged'] and path not in ('login/do_logout',) and self.headers.get('access_token') != session['access']:
             with lock: stats['badToken'].append(path)
             return self.json({'errorMessage': '令牌无效'})
+        if TENANTLESS and hasattr(self, 't_' + path.replace('/', '_')): return getattr(self, 't_' + path.replace('/', '_'))(form, q, raw)
         handler = getattr(self, 'p_' + path.replace('/', '_'), None)
         if handler is None: return self.json({'errorMessage': '没有这个接口'})
         return handler(form, q, raw)
@@ -152,15 +256,22 @@ class Portal(http.server.BaseHTTPRequestHandler):
         if FAIL == 'tenant' or form.get('fortTenantName') != TENANT: return self.json({'checkTenantName': '0'})
         return self.json({'checkTenantName': '1', 'fortTenantName': TENANT, 'fortTenantId': 't' * 24, 'fortTenantIdReal': 'r' * 24})
     def p_login_get_auth(self, form, q, raw):
-        methods = ['2-用户名+密码(默认方式)'] + ([] if FAIL == 'method' else ['34-用户名+密码+手机APP动态口令'])
-        return self.json({'contentsAuths': methods if form.get('fortTenantId') == 'r' * 24 else []})
-    def p_login_get_code(self, form, q, raw): return self.json({'success': 'success'})
+        return self.json({'contentsAuths': [NAMES.get(m, m + '-其他方式') for m in OFFERED] if form.get('fortTenantId') == 'r' * 24 else []})
+    def p_login_get_code(self, form, q, raw):
+        with lock: stats['codes'].append(form.get('code'))
+        return self.json({'success': 'success'})
     def p_login_do_login(self, form, q, raw):
         # Sent as the page puts it together: not encoded.
         fields = dict(p.split('=', 1) for p in raw.split('&') if '=' in p)
         with lock: stats['logins'] += 1
-        code_ok = decode64(fields.get('cellPhonePwd', '')) in (totp(time.time()), totp(time.time() - 30))
-        if (fields.get('loginMethod') != '34' or fields.get('username') != USER or fields.get('pwd') != sm3(PASSWORD) or not code_ok
+        method = fields.get('loginMethod')
+        with lock: stats['loginMethods'].append(method)
+        # The fields of the page's makeQuery() for the method, exactly: 34 with the app's code, 2 without one.
+        expected = ['loginRandom', 'loginMethod', 'username', 'pwd'] + (['cellPhonePwd'] if method == '34' else []) + ['fortTenantName', 'fortTenantId', 'fortTenantIdReal']
+        code_ok = method == '2' or decode64(fields.get('cellPhonePwd', '')) in (totp(time.time()), totp(time.time() - 30))
+        offered = OFFERED or ['2']
+        if (method not in offered or method not in ('2', '34') or list(fields) != expected or stats['codes'][-1:] != [method]
+                or fields.get('username') != USER or fields.get('pwd') != sm3(PASSWORD) or not code_ok
                 or fields.get('fortTenantIdReal') != 'r' * 24 or FAIL == 'password'):
             return self.json({'success': 'success', 'errorList': [{'error': '用户名或密码错误，还可以尝试4次'}]})
         rotated = secrets.token_hex(16)
@@ -182,13 +293,168 @@ class Portal(http.server.BaseHTTPRequestHandler):
         with lock: session.update(logged=False, access=None, action=None); stats['logouts'] += 1
         return self.json({'success': 'success'})
 
+    # ---- the tenantless portal's login ----
+    def t_login_equipment_cluster_start_and_mode(self, form, q, raw):
+        if FAIL == 'cluster-error': return self.send(500, '<html>error</html>', 'text/html')
+        if FAIL == 'cluster': return self.json({'mode': '1', 'hostname': 'fort9', 'port': '443', 'success': 'success', 'start': 1, 'vip': '192.0.2.200'})
+        return self.json({'mode': 'false', 'hostname': 'fort', 'port': '443', 'success': 'success', 'start': 'false'})
+    def t_login_getUserCode(self, form, q, raw):
+        if FAIL == 'no-usercode': return self.send(404, '<html>not here</html>', 'text/html')
+        if FAIL == 'usercode-redirect': return self.send(302, '', headers={'Location': '/fort/login'})
+        with lock: stats['userCodes'].append(form.get('username'))
+        if FAIL == 'svs': return self.json({'SVSInit': 'fail'})
+        known = form.get('username') != 'someone-else'  # a user the portal does not know
+        return self.json({'success': 'success', 'clientIp': '127.0.0.1', 'mode2Code': os.getenv('FORT_MODE2', ''),
+                          'fortUser': {'fortCertIdenty': None, 'fortAuthenticationCode': AUTH_CODE if known else None}})
+    def t_login_do_login(self, form, q, raw):
+        fields = dict(p.split('=', 1) for p in raw.split('&') if '=' in p)
+        with lock: stats['logins'] += 1
+        calls = stats['calls']
+        # The page's save(): setsctime() (login/abc) right before; the fields of its getLoginData() for "2-".
+        ok = (list(fields) == ['loginRandom', 'username', 'pwd', 'flag', 'codeInclude'] and fields['flag'] == '2' and fields['codeInclude'] == ''
+              and fields['username'] == USER and fields['pwd'] == sm3(PASSWORD) and stats['userCodes'][-1:] == [USER]
+              and calls[-2:-1] == ['POST login/abc'] and FAIL != 'password')
+        if not ok:
+            return self.json({'fortPasswordStrategy': {'fortPeriod': '90'}, 'errorList': [{'error': '用户名或密码错误！'}], 'success': 'success', 'userAccount': fields.get('username', ''), 'fortForbiddenCharacter': []})
+        rotated = secrets.token_hex(16)
+        with lock: session.update(logged=True, access='access-1', action='action-1', cookie=rotated, form=raw)
+        answer = {'fortPasswordStrategy': POLICY, 'errorList': [], 'success': 'success', 'userAccount': USER, 'fortForbiddenCharacter': [{'fortForbiddenCharacterValue': ' forbidden '}],
+                  'accessToken': 'access-1', 'actionToken': 'action-1'}
+        if os.getenv('FORT_CODE_INCLUDE1'): answer['codeInclude1'] = os.getenv('FORT_CODE_INCLUDE1')
+        if os.getenv('FORT_CODE_INCLUDE'): answer['codeInclude'] = os.getenv('FORT_CODE_INCLUDE')
+        if FAIL == 'change-password': answer.update(codeInclude1='2', fortPeriod='2')
+        if FAIL == 'admin-ip': answer.update(codeInclude1='2', fortAdminIp='不允许从这个地址登录')
+        if FAIL == 'no-error-list': del answer['errorList']
+        if FAIL == 'code-object': answer['codeInclude'] = {}
+        return self.json(answer, headers={'Set-Cookie': f'FORTSESSIONID={rotated}; Path=/fort; HttpOnly'})
+    def t_login_setSeesionPwd(self, form, q, raw): return self.json({'changePwdFlag': 'false'})
+    def t_login_isWarn(self, form, q, raw):
+        with lock: stats['calls'].append('isWarn:' + ('form' if raw == session['form'] else 'other'))
+        return self.json({'isWarn': 'msg'} if FAIL == 'session-warn' else {'isWarn': ''})
+    def t_equipment_get_super_ip(self, form, q, raw):
+        if not self.need(): return
+        return self.send(200, VIP, 'text/plain;charset=UTF-8')
+    def t_sso_list_sso(self, form, q, raw):
+        if FAIL == 'array-answer': return self.json([])
+        if q.get('page_size', [''])[0] != form.get('pagination.pageSize'): return self.json({'errorMessage': 'page_size'})
+        return self.p_sso_list_sso(form, q, raw)
+    def t_sso_get_sso_cmd(self, form, q, raw): return self.sso_tenantless(raw, False)
+    def t_sso_get_sso_ftp(self, form, q, raw): return self.sso_tenantless(raw, True)
+    def sso_tenantless(self, raw, files):
+        if not self.need(): return
+        fields = dict(p.split('=', 1) for p in raw.split('&') if '=' in p)
+        order = (['fortSsoVoQuery.fortResoureceId', 'fortSsoVoQuery.fortAccountId', 'fortSsoVoQuery.fortOperationsProtocolId', 'fortSsoVoQuery.fortIp', 'selectResourceIp', 'fortSsoVoQuery.fortClientToolId']
+                 if files else ['fortSsoVoQuery.fortResoureceId', 'fortSsoVoQuery.fortAccountId', 'fortSsoVoQuery.fortIp', 'fortSsoVoQuery.fortOperationsProtocolId', 'selectResourceIp', 'fortSsoVoQuery.clientId'])
+        if list(fields) != order + ['ssoPwd', 'ssoAccount', 'vip'] or fields['vip'] != VIP or stats['calls'][-2:-1] != ['POST equipment/get_super_ip']:
+            return self.json({'errorMessage': '字段不对'})
+        if FAIL == 'no-sso': return self.json({'errorMessage': '没有可用的授权'})
+        resource = next((a for a in ASSETS if a['fortResourceId'] == fields.get('fortSsoVoQuery.fortResoureceId')), None)
+        if resource is None or fields.get('fortSsoVoQuery.fortIp') != '127.0.0.1' or fields.get('selectResourceIp') != resource['fortResourceIp']:
+            return self.json({'errorMessage': '资源不对'})
+        account = fields['fortSsoVoQuery.fortAccountId']
+        if account not in account_ids(resource):
+            with lock: stats['strangers'].append(account)
+            return self.json({'success': 'success'})
+        if account.startswith('usr') or FAIL == 'no-pass':
+            name = decode64(urllib.parse.unquote(urllib.parse.unquote(fields['ssoAccount'])))
+            password = decode64(urllib.parse.unquote(urllib.parse.unquote(fields['ssoPwd'])))
+            with lock: stats['credentials'].append(name)
+            if name != (TARGET_USER if account.startswith('usr') else PRESET[account[:3]]) or password != TARGET_PASSWORD: return self.json({'errorMessage': '目标账号或密码错误'})
+        elif fields['ssoAccount'] != 'undefined' or fields['ssoPwd'] != 'undefined':
+            return self.json({'errorMessage': '代填参数不对'})
+        with lock: stats['targets'].append({'resource': resource['fortResourceName'], 'account': account, 'files': files})
+        answer = {'fortSsoVoQuery': {'sid': SID, 'fortAccountId': account, 'fortResourceIp': resource['fortResourceIp'], 'fortAccountPassword': ''}, 'success': 'success'}
+        if FAIL == 'empty-error': answer['errorMessage'] = ''
+        return self.json(answer)
+    def t_sso_is_no_pass(self, form, q, raw):
+        if not self.need(): return
+        if form.get('fortIp') != '127.0.0.1' or form.get('accountId', '')[:3] not in ('acc', 'dom', 'ads'): return self.json({'errorMessage': 'is_no_pass'})
+        with lock: stats['noPass'].append(form['accountId'])
+        return self.json({'isNoPass': NO_PASS, 'userLoginMethod': LOGIN_METHOD})
+    # ---- the tenantless portal's remote desktops ----
+    def t_sso_get_rdp_version(self, form, q, raw):
+        if not self.need(): return
+        with lock: stats['rdpVersions'] += 1
+        return self.json({'fortProrocolProxyIp': '127.0.0.1', 'auditVideoStrategyConfig_video': '0', 'fortRDPSsoVideoClipFile': '0', 'fortClusterEnvironment': '0',
+                          'fortRDPVersion': os.getenv('FORT_RDP_VERSION', '1'), 'fortProrocolProxyPort': '443'})
+    def t_resource_select_resource(self, form, q, raw):
+        if not self.need(): return
+        resource = next((a for a in ASSETS if a['fortResourceId'] == form.get('fortResourceId')), None)
+        if resource is None: return self.json({'errorMessage': '资源不存在'})
+        details = {'fortResourceId': resource['fortResourceId'], 'fortResourceTypeId': resource['fortResourceTypeId'], 'fortResourceName': resource['fortResourceName'],
+                   'fortResourceIp': resource['fortResourceIp'], 'fortFtpCode': 1, 'fortRdpCode': 3}
+        code = os.getenv('FORT_RDP_CODE', '3')
+        if code == 'missing': del details['fortRdpCode']
+        else: details['fortRdpCode'] = None if code == 'null' else int(code)
+        return self.json({'success': 'success', 'fortResource': details, 'fortResourceWhiteList': []})
+    def t_resource_get_saved_rdp(self, form, q, raw):
+        if not self.need(): return
+        with lock: stats['rdpCodes'].append(form.get('code'))
+        if FAIL == 'saved-rdp': return self.json({'success': 'fail'})
+        return self.json({'rdps': RDP_CODES.get(form.get('code'), []), 'success': 'success'})
+    def t_sso_get_sso_graphic(self, form, q, raw):
+        if not self.need(): return
+        fields = dict(p.split('=', 1) for p in raw.split('&') if '=' in p)
+        resource = next((a for a in ASSETS if a['fortResourceId'] == fields.get('fortSsoVoQuery.fortResoureceId')), None)
+        if resource is None or resource['fortResourceTypeId'] != WINDOWS or fields.get('fortSsoVoQuery.fortIp') != '127.0.0.1' or fields.get('selectResourceIp') != resource['fortResourceIp']:
+            return self.json({'errorMessage': '资源不对'})
+        account = fields.get('fortSsoVoQuery.fortAccountId', '')
+        names = accounts_of(resource)
+        if account not in names:
+            with lock: stats['strangers'].append(account)
+            return self.json({'success': 'success'})
+        name = names[account]
+        typed = name in TYPED or one_equals(NO_PASS)
+        # Since its clients were asked (the row opened, then the click), in the page's order.
+        calls = stats['calls']
+        start = len(calls) - 1 - calls[::-1].index('POST sso/get_operator_client_by_resource') if 'POST sso/get_operator_client_by_resource' in calls else 0
+        expected = (['POST sso/get_operator_client_by_resource', 'POST resource/select_resource', 'POST resource/get_saved_rdp'] + ([] if name in TYPED else ['POST sso/is_no_pass'])
+                    + ['POST equipment/get_super_ip', 'POST sso/get_sso_graphic'])
+        if calls[start:] != expected or stats['rdpVersions'] == 0: return self.json({'errorMessage': '顺序不对'})
+        if name == '$aduser' and not typed and not ad_login(): return self.json({'errorMessage': '$aduser 不该发出'})
+        common = ['fortSsoVoQuery.fortResoureceId', 'fortSsoVoQuery.fortAccountId', 'fortSsoVoQuery.fortIp', 'fortSsoVoQuery.fortClientToolId', 'fortSsoVoQuery.clientId']
+        if fields.get('fortSsoVoQuery.fortClientToolId') != '1000000000007' or fields.get('fortSsoVoQuery.clientId') != '1000000000007' or fields.get('vip') != VIP:
+            return self.json({'errorMessage': '客户端不对'})
+        if typed:
+            # getSsoVncData, as recorded.
+            if list(fields) != common + ['ssoPwd', 'ssoAccount', 'selectResourceIp', 'isConsole', 'vip', 'fortSsoVoQuery.resolution'] or fields['isConsole'] != '0':
+                return self.json({'errorMessage': '字段不对'})
+            width, _, height = fields['fortSsoVoQuery.resolution'].partition('*')
+            if not (width.isdigit() and height.isdigit()): return self.json({'errorMessage': '分辨率不对'})
+            user = decode64(urllib.parse.unquote(urllib.parse.unquote(fields['ssoAccount'])))
+            password = decode64(urllib.parse.unquote(urllib.parse.unquote(fields['ssoPwd'])))
+            with lock: stats['credentials'].append(user)
+            if user != (TARGET_USER if name in TYPED else page_fill(name)) or password != TARGET_PASSWORD: return self.json({'errorMessage': '目标账号或密码错误'})
+        else:
+            # getSsoGraphicData with "": undefined for both, the codes of the machine, its choices as they first are.
+            codes = '-'.join(c.split('-')[0] for c in RDP_CODES.get(machine_code(), [])) if FAIL != 'saved-rdp' else ''
+            if (list(fields) != common + ['ssoMethod', 'selectResourceIp', 'ssoAccount', 'ssoPwd', 'codes', 'fortSsoVoQuery.fortRdpConsole', 'func', 'fortSsoVoQuery.resolution', 'vip']
+                    or (fields['ssoMethod'], fields['ssoAccount'], fields['ssoPwd'], fields['codes'], fields['fortSsoVoQuery.fortRdpConsole'], fields['func'], fields['fortSsoVoQuery.resolution'])
+                    != ('', 'undefined', 'undefined', codes, '0', 'undefined%252Cundefined', 'adap')):
+                return self.json({'errorMessage': '字段不对'})
+        with lock: stats['desktops'].append({'resource': resource['fortResourceName'], 'account': account, 'typed': typed, 'resolution': fields['fortSsoVoQuery.resolution']})
+        target = resource['fortResourceIp'] + (' x' if FAIL == 'rdp-target' else '')
+        return self.json({'fortSsoVoQuery': {'sid': SID, 'subSid': None, 'fortResoureceId': resource['fortResourceId'], 'fortResourceName': resource['fortResourceName'], 'fortResourceTypeId': WINDOWS,
+                                             'fortResourceIp': target, 'fortOperationsProtocolId': '1000000000002' if FAIL == 'rdp-protocol' else '1000000000008',
+                                             'fortOperationsProtocolName': 'RDP', 'fortOperationsProtocolPort': '3389', 'fortAccountId': account, 'fortAccountName': name,
+                                             'fortAccountPassword': '', 'fortIp': '127.0.0.1', 'fortRdpConsole': None}, 'success': 'success'})
+
+    def t_process_set_double_approval_sid(self, form, q, raw):
+        if not self.need(): return
+        if 'action_token' in self.headers:
+            with lock: stats['badToken'].append('action_token sent')
+        with lock: stats['registered'].append(form.get('sid')); session['action'] = 'action-%d' % (len(stats['registered']) + 2)
+        return self.json({'success': 'success'}, headers={'action_token': session['action']})
+
     # ---- resources ----
     def need(self):
         if not session['logged']: self.send(302, '', headers={'Location': '/fort/login'}); return False
         return True
     def p_sso_get_sshd_port(self, form, q, raw):
         if not self.need(): return
-        return self.json({'sshd_port': os.getenv('FORT_SSH_PORT', '2222'), 'success': 'success'})
+        answer = {'sshd_port': os.getenv('FORT_SSH_PORT', '2222'), 'success': 'success'}
+        if TENANTLESS and os.getenv('FORT_RDP_PORT') != 'none': answer['rdp_port'] = os.getenv('FORT_RDP_PORT', '12025')
+        return self.json(answer)
     def p_sso_list_department_tree(self, form, q, raw):
         if not self.need(): return
         return self.json({'fortTree': [{'id': 'd' * 24, 'name': 'synthetic'}]})
@@ -203,6 +469,10 @@ class Portal(http.server.BaseHTTPRequestHandler):
                           'pageSum': str(max(1, -(-len(rows) // size))), 'list': page, 'hasPageUp': str(index > 1).lower(), 'hasPageDown': str(index * size < len(rows)).lower(), 'offSite': '0'}, 'success': 'success'})
     def p_sso_get_operator_client_by_resource(self, form, q, raw):
         if not self.need(): return
+        if form.get('fortSsoClientToolQuery.fortResourceTypeId') == WINDOWS:
+            # As recorded for a Windows machine.
+            protocols = 'protoco:1000000000004:FTP' if FAIL == 'no-rdp' else 'protoco:1000000000004:FTP|protoco:1000000000008:RDP'
+            return self.json({'success': 'success', 'client': [{'fortProtocolClient': '1000000000007:rdp', 'fortOperationsProtocol': protocols}], 'ssoUrgent': None, 'ssoAuditEmergency': '0'})
         return self.json({'success': 'success', 'client': [{'fortProtocolClient': '1000000000002:Xshell|1000000000032:Xftp|1000000000005:putty',
                                                              'fortOperationsProtocol': 'protoco:1000000000002:SSH2|protoco:1000000000005:SFTP'}], 'ssoUrgent': None, 'ssoAuditEmergency': '0'})
     def sso(self, raw, files):
@@ -217,6 +487,9 @@ class Portal(http.server.BaseHTTPRequestHandler):
         if not files and (fields.get('fortSsoVoQuery.fortOperationsProtocolId') != '1000000000002' or fields.get('fortSsoVoQuery.clientId') != '1000000000002'):
             return self.json({'errorMessage': 'ssh'})
         account = fields.get('fortSsoVoQuery.fortAccountId', '')
+        if account not in account_ids(resource):
+            with lock: stats['strangers'].append(account)
+            return self.json({'success': 'success'})
         if account.startswith('usr') or FAIL == 'no-pass':
             password = decode64(urllib.parse.unquote(urllib.parse.unquote(fields.get('ssoPwd', ''))))
             if fields.get('ssoAccount') != TARGET_USER or password != TARGET_PASSWORD: return self.json({'errorMessage': '目标账号或密码错误'})

@@ -15,8 +15,8 @@ public sealed class Alpha16Tests
 {
     static void Settle(Window window) { for (int i = 0; i < 3; i++) { window.UpdateLayout(); Dispatcher.UIThread.RunJobs(); } }
 
-    /// <summary>"传输管理" opens from its button to the right and down, inside the window: the button is near the left edge of
-    /// the window, and the list grew leftwards past it (a user's screenshot, alpha.15).</summary>
+    /// <summary>"传输管理" opens downwards to the side where the window has room: to the right of its button where it is near the
+    /// left edge (a user's screenshot, alpha.15), to the left where it is at the right edge (alpha.16).</summary>
     [AvaloniaFact]
     public async Task TheTransferListOpensRightwardsFromItsButton()
     {
@@ -45,6 +45,27 @@ public sealed class Alpha16Tests
             window.CaptureRenderedFrame()!.Save(Path.Combine(Paths.Evidence, "transfer-list-placement.png"));
             button.Flyout.Hide();
             Settle(window);
+
+            // Where the files fill the window (an SFTP session), the button is at its right edge: the list opens leftwards
+            // (a user's screenshot, alpha.16).
+            var files = (await h.Model.AcceptLaunchAsync(LaunchPlan.Parse(["--entry=xftp", "-newtab", "文件", "-url", $"ssh://synthetic:synthetic-only@127.0.0.1:{shell.Port}"])))!;
+            h.Model.Selected = files;
+            Settle(window);
+            var right = window.GetVisualDescendants().OfType<Button>().Single(b => Avalonia.Automation.AutomationProperties.GetName(b) == "传输管理" && b.IsEffectivelyVisible);
+            Assert.True(right.TranslatePoint(new Point(0, 0), window)!.Value.X + WorkspaceView.TransferListWidth > window.Bounds.Width, "the button is near the right edge");
+            right.Flyout!.ShowAt(right);
+            Settle(window);
+            Assert.Equal(Avalonia.Controls.PlacementMode.BottomEdgeAlignedRight, ((Flyout)right.Flyout).Placement);
+            right.Flyout.Hide();
+            Settle(window);
+            // And back in the terminal session, rightwards again.
+            h.Model.Selected = w;
+            Settle(window);
+            button.Flyout.ShowAt(button);
+            Settle(window);
+            Assert.Equal(Avalonia.Controls.PlacementMode.BottomEdgeAlignedLeft, ((Flyout)button.Flyout).Placement);
+            button.Flyout.Hide();
+            Settle(window);
             foreach (var x in h.Model.Workspaces.ToList()) h.Model.Close(x);
         }
         finally { window.Close(); }
@@ -69,11 +90,20 @@ public sealed class Alpha16Tests
 
     /// <summary>A server that answers "failure" for the attributes of an open file (a bastion's SFTP, 2026-11-28: an upload
     /// failed at 100 %, right after its check): uploads, "新建文件", the editor's reads, saves and "另存为", and replacing a
-    /// file are all checked by their path (owner and group kept, the mode set by the path), and committed.</summary>
-    [AvaloniaFact]
-    public async Task FilesWorkWhenTheServerCannotSayWhatAnOpenFileIs()
+    /// file are all checked by their path (owner and group kept, the mode set by the path), and committed. Also where the
+    /// path of a file still open for writing is "No such file" (alpha.16 failed so), where the handle refuses only after the
+    /// content was written (where alpha.15 failed), and where only the path of an open file is refused (alpha.17).</summary>
+    [AvaloniaTheory]
+    [InlineData("1", false)]
+    [InlineData("1", true)]
+    [InlineData("written", false)]
+    [InlineData("written", true)]
+    [InlineData("", true)]
+    public async Task FilesWorkWhenTheServerCannotSayWhatAnOpenFileIs(string noHandleStats, bool hiddenWhileOpen)
     {
-        using var fixture = LoopbackFixture.Ssh(new Dictionary<string, string> { ["FIXTURE_POSIX"] = "1", ["FIXTURE_NO_FSTAT"] = "1" });
+        var environment = new Dictionary<string, string> { ["FIXTURE_POSIX"] = "1", ["FIXTURE_NO_FSTAT"] = noHandleStats };
+        if (hiddenWhileOpen) environment["FIXTURE_HIDE_OPEN"] = "1";
+        using var fixture = LoopbackFixture.Ssh(environment);
         using var h = new StudioHarness();
         var w = await Files(h, fixture.Port);
         var a = w.FileRoots.First(n => n.Name == "a");
@@ -85,7 +115,11 @@ public sealed class Alpha16Tests
         await Pump(() => w.Transfers!.Visible.Count == 1 && !w.Transfers.Visible[0].IsActive, 30);
         var done = Assert.Single(w.Transfers!.Visible);
         Assert.True(done.IsDone, done.StateText);
-        Assert.True(fixture.Stats().GetProperty("handleStats").GetInt32() > 0, "the server was asked by handle and refused");
+        var stats = fixture.Stats();
+        if (noHandleStats.Length > 0) Assert.True(stats.GetProperty("handleStats").GetInt32() > 0, "the server was asked by handle and refused");
+        // Where the handle answers, it is checked by its handle first (asked the path while it was open, refused, and then
+        // checked by the path once closed).
+        else Assert.True(stats.GetProperty("hiddenStats").GetInt32() > 0, "the open file's path was asked and refused");
         await Pump(() => a.Children.Any(c => c.Name == "上传.txt"));
         var node = a.Children.First(c => c.Name == "上传.txt");
 
@@ -109,7 +143,8 @@ public sealed class Alpha16Tests
         var created = w.Transfers.Visible.Single(i => i.Name.Contains("新建.txt"));
         Assert.True(created.IsDone, created.StateText);
 
-        // Replacing it by an upload: done, and nothing is left behind.
+        // Replacing it by an upload: done, its mode kept (not the temporary file's), and nothing is left behind.
+        Assert.Equal(0b110_100_100, fixture.Command("chmod 644 a/上传.txt").GetProperty("mode").GetInt32());
         File.WriteAllText(local, "第二版\n");
         h.Interaction.ConfirmAnswer = true;
         int before = w.Transfers.Visible.Count;
@@ -117,6 +152,7 @@ public sealed class Alpha16Tests
         await Pump(() => w.Transfers.Visible.Count == before + 1 && w.Transfers.Visible.All(i => !i.IsActive), 30);
         var replaced = w.Transfers.Visible.Last();
         Assert.True(replaced.IsDone, replaced.StateText);
+        Assert.Equal(0b110_100_100, fixture.Command("mode a/上传.txt").GetProperty("mode").GetInt32());
         w.SelectedNode = a;
         w.RefreshDirectoryCommand.Execute(null);
         await Pump(() => !a.Children.Any(c => c.Name.StartsWith(".forterm-upload-", StringComparison.Ordinal)) && a.Children.Any(c => c.Name == "新建.txt"), 15);

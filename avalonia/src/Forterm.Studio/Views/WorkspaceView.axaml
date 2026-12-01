@@ -78,12 +78,15 @@
               <Button Classes="flat" Command="{Binding CdToTerminalCommand}" IsVisible="{Binding CanUseTerminalFromFiles}" ToolTip.Tip="执行 CD 命令到终端" AutomationProperties.Name="执行 CD 命令到终端">
                 <c:StrokeIcon Data="{StaticResource Icon.Terminal}" Width="14" Height="14" Thickness="1.8"/>
               </Button>
+              <Button Name="RootButton" Classes="flat" Classes.on="{Binding IsRootMode}" Command="{Binding RootModeCommand}" IsVisible="{Binding CanRootMode}" ToolTip.Tip="用 root 访问：借一个切换成 root（su -）的终端操作文件；再点一次退出" AutomationProperties.Name="root 模式">
+                <c:StrokeIcon Data="{StaticResource Icon.Shield}" Width="14" Height="14" Thickness="1.8"/>
+              </Button>
               <Button Name="FileViewButton" Classes="flat" ToolTip.Tip="排序和显示" AutomationProperties.Name="排序和显示">
                 <c:StrokeIcon Data="{StaticResource Icon.Sort}" Width="14" Height="14" Thickness="1.8"/>
                 <Button.Flyout><MenuFlyout Placement="BottomEdgeAlignedLeft"/></Button.Flyout>
               </Button>
             </StackPanel>
-            <Button Grid.Column="1" Classes="flat" ToolTip.Tip="传输管理" AutomationProperties.Name="传输管理" IsEnabled="{Binding Transfers, Converter={x:Static ObjectConverters.IsNotNull}}">
+            <Button Name="TransferButton" Grid.Column="1" Classes="flat" ToolTip.Tip="传输管理" AutomationProperties.Name="传输管理" IsEnabled="{Binding Transfers, Converter={x:Static ObjectConverters.IsNotNull}}">
               <Panel>
                 <c:StrokeIcon Data="{StaticResource Icon.Transfer}" Width="15" Height="15"/>
                 <Border Classes="badge" IsVisible="{Binding Transfers.HasActive, FallbackValue=False}" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-7,-9,0">
@@ -91,8 +94,8 @@
                 </Border>
               </Panel>
               <Button.Flyout>
-                <!-- From the button to the right and down: the button is near the left edge of the window, and a list that
-                     grew leftwards from it went past the window (alpha.15). -->
+                <!-- Down, and to whichever side the window has room for it (WorkspaceView.TransferSide): on Windows a list
+                     that grew past the window went onto the desktop, on the left (alpha.15) and on the right (alpha.16). -->
                 <Flyout Placement="BottomEdgeAlignedLeft">
                   <Border Width="400" Padding="4" DataContext="{Binding Transfers}" x:DataType="vm:TransferListViewModel">
                     <DockPanel>
@@ -185,6 +188,18 @@
               </ItemsControl>
             </StackPanel>
           </ScrollViewer>
+
+          <!-- root mode: waiting for su, or on -->
+          <Border Name="RootBar" DockPanel.Dock="Top" IsVisible="{Binding IsRootMode}" Background="{DynamicResource St.Notice}" Padding="8,5" Margin="6,0,6,4" CornerRadius="5">
+            <DockPanel>
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="2" VerticalAlignment="Top" Margin="6,0,0,0">
+                <Button Classes="secondary" Padding="8,2" FontSize="11.5" Content="已切换" Command="{Binding RootReadyCommand}" IsVisible="{Binding IsRootWaiting}" IsEnabled="{Binding CanRootReady}" ToolTip.Tip="终端里已经 su - 成为 root" AutomationProperties.Name="已切换到 root"/>
+                <Button Classes="flat" Padding="6,2" FontSize="11.5" Content="退出" Command="{Binding RootExitCommand}" ToolTip.Tip="退出 root 模式（终端里的 root shell 不动）" AutomationProperties.Name="退出 root 模式"/>
+              </StackPanel>
+              <c:StrokeIcon DockPanel.Dock="Left" Data="{StaticResource Icon.Shield}" Width="12" Height="12" Thickness="2" Brush="{DynamicResource St.Accent}" VerticalAlignment="Top" Margin="0,2,6,0"/>
+              <TextBlock Text="{Binding RootText}" TextWrapping="Wrap" FontSize="11.5"/>
+            </DockPanel>
+          </Border>
 
           <!-- the linked file session is gone -->
           <Border Name="LinkedSourceLost" DockPanel.Dock="Bottom" IsVisible="{Binding IsLinkedSourceLost}" Background="{DynamicResource St.Notice}" Padding="8,5" Margin="6,0,6,6" CornerRadius="5">

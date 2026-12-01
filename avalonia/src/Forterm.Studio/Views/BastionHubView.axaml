@@ -65,7 +65,7 @@
         </Border>
         <TextBlock Text="还没有堡垒机账户" FontSize="17" FontWeight="SemiBold" HorizontalAlignment="Center" Foreground="{DynamicResource St.TextStrong}" Margin="0,4,0,0"/>
         <TextBlock Classes="dim" TextAlignment="Center" TextWrapping="Wrap" FontSize="12.5" LineHeight="20"
-                   Text="添加堡垒机账户（门户地址、租户、用户名，可选保存密码和动态口令密钥）后，可以在这里不进浏览器登录堡垒机，列出能访问的机器，直接打开 SSH / SFTP。"/>
+                   Text="添加堡垒机账户（门户地址、用户名，登录页有租户的填租户，可选保存密码和动态口令密钥）后，可以在这里不进浏览器登录堡垒机，列出能访问的机器，直接打开 SSH / SFTP。"/>
         <Button Classes="primary" Command="{Binding AddCommand}" HorizontalAlignment="Center" Margin="0,6,0,0" AutomationProperties.Name="添加堡垒机账户（空状态）">
           <StackPanel Orientation="Horizontal" Spacing="6"><c:StrokeIcon Data="{StaticResource Icon.Plus}" Width="12" Height="12" Thickness="2.4" Brush="{DynamicResource St.OnAccent}"/><TextBlock Text="添加堡垒机账户" VerticalAlignment="Center"/></StackPanel>
         </Button>
@@ -82,7 +82,7 @@
             <TextBlock Classes="label" Text="门户"/>
             <TextBlock Grid.Column="1" Text="{Binding Selected.Portal, FallbackValue=''}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
             <TextBlock Grid.Row="1" Classes="label" Text="租户"/>
-            <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding Selected.Account.TenantName, FallbackValue=''}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+            <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding Selected.Tenant, FallbackValue=''}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
             <TextBlock Grid.Row="2" Classes="label" Text="用户名"/>
             <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding Selected.Account.Username, FallbackValue=''}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
           </Grid>
@@ -95,7 +95,7 @@
           </StackPanel>
         </Button>
         <StackPanel IsVisible="{Binding !Selected.CanLogIn, FallbackValue=False}" Spacing="8">
-          <TextBlock Classes="dim" TextWrapping="Wrap" TextAlignment="Center" FontSize="12.5" Text="登录需要 https:// 开头的门户地址、租户名称和用户名，请先编辑这个账户。"/>
+          <TextBlock Classes="dim" TextWrapping="Wrap" TextAlignment="Center" FontSize="12.5" Text="登录需要 https:// 开头的门户地址和用户名，请先编辑这个账户。"/>
           <Button Classes="secondary" Content="编辑账户" Command="{Binding ManageCommand}" HorizontalAlignment="Center"/>
         </StackPanel>
         <TextBlock Name="LoginStatus" Text="{Binding Current.Status, FallbackValue=''}" TextWrapping="Wrap" TextAlignment="Center" FontSize="12.5" Foreground="{DynamicResource St.TextDim}"/>
@@ -214,8 +214,9 @@
                     </ComboBox.ItemTemplate>
                   </ComboBox>
                   <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="12,0,0,0">
-                    <Button Classes="connect" Content="SSH" Command="{Binding SshCommand}" IsEnabled="{Binding Owner.IsIdle}" ToolTip.Tip="在 Forterm 里打开终端（双击这一行也可以）" AutomationProperties.Name="SSH"/>
-                    <Button Classes="tool" Content="SFTP" Command="{Binding SftpCommand}" IsEnabled="{Binding Owner.IsIdle}" ToolTip.Tip="在 Forterm 里打开文件会话" AutomationProperties.Name="SFTP"/>
+                    <Button Classes="connect" Content="SSH" Command="{Binding SshCommand}" IsEnabled="{Binding Owner.IsIdle}" IsVisible="{Binding IsTerminal}" ToolTip.Tip="在 Forterm 里打开终端（双击这一行也可以）" AutomationProperties.Name="SSH"/>
+                    <Button Classes="tool" Content="SFTP" Command="{Binding SftpCommand}" IsEnabled="{Binding Owner.IsIdle}" IsVisible="{Binding IsTerminal}" ToolTip.Tip="在 Forterm 里打开文件会话" AutomationProperties.Name="SFTP"/>
+                    <Button Classes="connect" Content="远程桌面" Command="{Binding DesktopCommand}" IsEnabled="{Binding Owner.IsIdle}" IsVisible="{Binding IsDesktop}" ToolTip.Tip="交给堡垒机的客户端（IsompSSO）打开远程桌面（双击这一行也可以）" AutomationProperties.Name="远程桌面"/>
                   </StackPanel>
                 </Grid>
               </DataTemplate>

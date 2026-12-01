@@ -151,6 +151,17 @@ internal sealed class ScriptedInteraction(params string[][] answers) : IStudioIn
     /// <summary>Runs when a confirmation is answered (simulates something changing right after it).</summary>
     public Action<string>? OnConfirm { get; set; }
     public Task<bool> ConfirmAsync(string title, string message, string confirmText, bool danger) { Confirms.Add(title + "：" + message); OnConfirm?.Invoke(title); return Task.FromResult(ConfirmAnswer); }
+    public List<FolderUploadQuestion> FolderUploads { get; } = new();
+    /// <summary>What "上传文件夹" answers (with <see cref="ConfirmAnswer"/> false: cancelled). File by file unless a test
+    /// chooses, as before alpha.17; the dialog itself starts at compressed.</summary>
+    public FolderUploadChoice FolderUploadAnswer { get; set; } = new(FolderUploadWay.FileByFile, ArchiveAfter.Keep);
+    public Task<FolderUploadChoice?> ChooseFolderUploadAsync(FolderUploadQuestion question)
+    {
+        FolderUploads.Add(question);
+        Confirms.Add($"上传文件夹：{question.Files} 个文件、{question.Directories} 个子目录。" + (question.SkippedLinks > 0 ? $"跳过 {question.SkippedLinks} 个符号链接" : ""));
+        OnConfirm?.Invoke("上传文件夹");
+        return Task.FromResult(ConfirmAnswer ? FolderUploadAnswer : null);
+    }
     public Task<string?> PromptTextAsync(string title, string label, string initial) => Task.FromResult(PromptAnswer);
     public Task<bool> EditConnectionAsync(ConnectionEditorViewModel editor) => Editor?.Invoke(editor) ?? Task.FromResult(false);
     public Task<string?> PickOpenFileAsync(string title) => Task.FromResult(OpenFile);
@@ -178,6 +189,15 @@ internal sealed class ScriptedInteraction(params string[][] answers) : IStudioIn
     public void ClearClipboardLater(string expected, TimeSpan after) => ClipboardClears.Add((expected, after));
     public List<string> OpenedUrls { get; } = new();
     public Task OpenUrlAsync(string url) { OpenedUrls.Add(url); return Task.CompletedTask; }
+    /// <summary>Why the vendor's client could not open a remote desktop (null: it can), what it was handed, and what starting
+    /// it says (null: started).</summary>
+    public string? DesktopMissing { get; set; }
+    public List<string> DesktopsStarted { get; } = new();
+    public string? DesktopStartFails { get; set; }
+    public string Screen { get; set; } = "1600*900";
+    public string? DesktopClientMissing() => DesktopMissing;
+    public Task<string?> StartDesktopClientAsync(string address) { DesktopsStarted.Add(address); return Task.FromResult(DesktopStartFails); }
+    public string ScreenSize() => Screen;
     public AccountsViewModel? AccountsShown { get; private set; }
     public void ShowAccounts(AccountsViewModel accounts) => AccountsShown = accounts;
     public SettingsViewModel? SettingsShown { get; private set; }
@@ -190,10 +210,13 @@ internal sealed class ScriptedInteraction(params string[][] answers) : IStudioIn
     public Func<TunnelDefinition?, IReadOnlyList<StudioProfile>, TunnelDefinition?>? TunnelAnswer { get; set; }
     public Task<TunnelDefinition?> EditTunnelAsync(TunnelDefinition? existing, IReadOnlyList<StudioProfile> sshProfiles) => Task.FromResult(TunnelAnswer?.Invoke(existing, sshProfiles));
 
-    public Task<string[]?> AskCredentialsAsync(CredentialChallenge challenge, CancellationToken ct)
+    /// <summary>Runs before a credential question is answered (e.g. to lock meanwhile).</summary>
+    public Func<Task>? OnAsk { get; set; }
+    public async Task<string[]?> AskCredentialsAsync(CredentialChallenge challenge, CancellationToken ct)
     {
         Challenges.Add(challenge);
-        return Task.FromResult(queue.Count > 0 ? (string[]?)queue.Dequeue().ToArray() : null);
+        if (OnAsk != null) await OnAsk();
+        return queue.Count > 0 ? (string[]?)queue.Dequeue().ToArray() : null;
     }
 
     public Task<bool> ConfirmHostKeyAsync(HostKeyQuestion question, CancellationToken ct)

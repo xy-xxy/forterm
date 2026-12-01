@@ -53,13 +53,21 @@ public sealed partial class WorkspaceViewModel
         EnterDirectoryCommand = new AsyncCommand(EnterDirectoryAsync, Report);
         OpenEditorCommand = Command(async () => { if (selectedNode is { IsFile: true } node) await OpenEditorAsync(node); else FileNotice = "请选择一个文件"; });
         PermissionsCommand = Command(ChangePermissionsAsync);
-        CompressCommand = Command(async () => { if (selectedNode is { } node && await actions!.CompressAsync(node, lifetime.Token)) FileNotice = "压缩已排队（服务器端 tar）"; });
+        CompressCommand = Command(async () => { if (NotInRoot("压缩")) return; if (selectedNode is { } node && await actions!.CompressAsync(node, lifetime.Token)) FileNotice = "压缩已排队（服务器端 tar）"; });
         DownloadToDesktopCommand = Command(async () =>
         {
             if (selectedNode is not { } node) return;
             if (node.IsLink) { FileNotice = "链接不跟随；请在链接目标所在目录下载"; return; }
+            if (RootWaits()) return;
+            if (rootOn)
+            {
+                if (node.IsDirectory) { NotInRoot("下载文件夹"); return; }
+                await RootDownloadAsync(node, actions!.DownloadHereTarget(node.Name));
+                return;
+            }
             if (await actions!.DownloadToDesktopAsync(node, lifetime.Token) is { } target) { downloadedTo = Path.GetDirectoryName(target) ?? ""; FileNotice = "已加入下载队列 → " + target; }
         });
+        InitRootCommands();
     }
 
     void Report(Exception e) => FileNotice = e is OperationCanceledException ? "已取消" : Short(e.Message);
@@ -101,6 +109,8 @@ public sealed partial class WorkspaceViewModel
     /// <summary>One after the other; one that is refused does not keep the others back, and is named.</summary>
     async Task UploadAsync(string target, IReadOnlyList<string> paths, int unreachable)
     {
+        if (RootWaits()) return;
+        if (rootOn) { await RootUploadAsync(target, paths, unreachable); return; }
         int files = 0, folders = 0, left = unreachable;
         var refused = new List<string>();
         // Files first: their questions are short.
@@ -110,7 +120,7 @@ public sealed partial class WorkspaceViewModel
             string path = items[i], name = Path.GetFileName(Path.TrimEndingDirectorySeparator(path));
             try
             {
-                if (Directory.Exists(path)) { if (await actions!.UploadFolderAsync(target, path, lifetime.Token)) folders++; }
+                if (Directory.Exists(path)) { if (await actions!.UploadFolderAsync(target, path, lifetime.Token, Unpacker)) folders++; }
                 else if (File.Exists(path)) files += await actions!.UploadFilesAsync(target, [path], lifetime.Token);
                 else { left++; refused.Add($"“{name}”已不存在"); }
             }
@@ -162,17 +172,54 @@ public sealed partial class WorkspaceViewModel
 
     async Task UploadFolderAsync()
     {
+        if (NotInRoot("上传文件夹")) return;
         string target = CurrentDirectory;
         var folder = await interaction.PickFolderAsync("选择要上传到 " + target + " 的文件夹");
         if (folder == null) return;
-        if (await actions!.UploadFolderAsync(target, folder, lifetime.Token)) FileNotice = $"已加入传输队列：文件夹 {Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))} → {target}";
+        if (await actions!.UploadFolderAsync(target, folder, lifetime.Token, Unpacker)) FileNotice = $"已加入传输队列：文件夹 {Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))} → {target}";
     }
+
+    /// <summary>Unpacking an uploaded archive in the terminal is offered where these files have a terminal to type into.</summary>
+    Action<string>? Unpacker => Desk.session != null ? UnpackInTerminal : null;
+
+    /// <summary>"上传后在终端里解压": once the archive is up, shows the command and, when the user agrees, types it into a
+    /// terminal of the session that shows these files, in a subshell (its directory stays): the terminal named in the
+    /// question (the one "CD 到终端" would use, whether or not it is in front), re-checked by its shell afterwards, or a new
+    /// one where there is none. Asked every time, with the focus on "取消": it comes when the upload ends, maybe while the
+    /// user is typing.</summary>
+    void UnpackInTerminal(string command) => Avalonia.Threading.Dispatcher.UIThread.Post(async () =>
+    {
+        try
+        {
+            var desk = Desk;
+            if (disposed != 0 || desk.disposed != 0) return;
+            if (desk.session == null) { FileNotice = "压缩包已上传；没有可以输入命令的终端，没有解压"; return; }
+            var chosen = desk.ActiveTerminal is { Control.IsLive: true } live ? live : null;
+            long shell = chosen?.Control.SessionId ?? 0;
+            string intro = desk.IsLaunchedSession ? "这是控制器唤醒的临时会话，Studio 不会自动向它写入任何内容" + (desk.IsIdleOn ? "（你打开的空闲保活除外）" : "") + "。\n" : "";
+            string where = chosen != null ? $"终端“{chosen.Title}”" : "新开的终端";
+            if (!await interaction.ConfirmAsync("在终端里解压", intro + $"压缩包已上传。现在在{where}里输入下面的命令：在子 shell 里执行，不改变终端的当前目录；同名的文件夹已存在时不解压，解压成功后删除压缩包。\n堡垒机可能会审计；若终端是堡垒机菜单而不是 shell，请取消。\n\n" + command, "输入", danger: true))
+            { FileNotice = "压缩包已上传，没有解压"; return; }
+            // Typed into the shell the user was told of, not into one started since.
+            if (disposed != 0 || desk.disposed != 0 || !ReferenceEquals(desk, Desk) || chosen != null && (!desk.Terminals.Contains(chosen) || !chosen.Control.IsLive || chosen.Control.SessionId != shell))
+            { FileNotice = "终端已变化，解压命令没有输入；压缩包已上传"; return; }
+            var tab = chosen ?? await desk.AddTerminalAsync();
+            if (tab == null || disposed != 0 || desk.disposed != 0) { FileNotice = "终端不可用，解压命令没有输入；压缩包已上传"; return; }
+            desk.ActiveTerminal = tab;
+            long typedInto = tab.Control.SessionId;
+            bool written = await desk.WriteTerminalAsync(tab, "(" + command + ")\r", "解压命令", byUser: true);
+            FileNotice = written && tab.Control.SessionId == typedInto ? "已在终端里输入解压命令" : "解压命令可能没有输入到终端；压缩包已上传";
+        }
+        catch (Exception e) { FileNotice = "解压命令没有输入：" + Short(e.Message); }
+    });
 
     async Task CreateAsync(bool folder)
     {
+        if (RootWaits()) return;
         string parent = CurrentDirectory;
         string? name = await interaction.PromptTextAsync(folder ? "新建文件夹" : "新建文件", "名称（在 " + parent + " 下）", "");
         if (string.IsNullOrWhiteSpace(name)) return;
+        if (rootOn) { await RootCreateAsync(parent, name.Trim(), folder); return; }
         if (folder) actions!.CreateFolder(parent, name); else actions!.CreateFile(parent, name);
         FileNotice = folder ? "新建文件夹已排队" : "新建文件已排队（同名时不会覆盖）";
     }
@@ -180,6 +227,15 @@ public sealed partial class WorkspaceViewModel
     async Task DownloadAsync()
     {
         if (selectedNode is not { } node) { FileNotice = "请先选择要下载的文件或目录"; return; }
+        if (RootWaits()) return;
+        if (rootOn)
+        {
+            if (node.IsDirectory && !node.IsLink) { NotInRoot("下载文件夹"); return; }
+            if (node.IsLink) { FileNotice = "链接不跟随；请在链接目标所在目录下载"; return; }
+            var chosen = await interaction.PickSaveFileAsync("下载 " + node.Name, node.Name);
+            if (chosen != null) await RootDownloadAsync(node, chosen);
+            return;
+        }
         if (node.IsDirectory && !node.IsLink)
         {
             var folder = await interaction.PickFolderAsync("选择保存“" + node.Name + "”的本地位置");
@@ -193,6 +249,7 @@ public sealed partial class WorkspaceViewModel
 
     async Task RenameAsync()
     {
+        if (NotInRoot("重命名")) return;
         if (selectedNode is not { } node) return;
         string? name = await interaction.PromptTextAsync("重命名", "新名称", node.Name);
         if (string.IsNullOrWhiteSpace(name) || name.Trim() == node.Name) return;
@@ -202,6 +259,7 @@ public sealed partial class WorkspaceViewModel
 
     async Task DeleteAsync()
     {
+        if (NotInRoot("删除")) return;
         if (selectedNode is not { } node) return;
         if (await actions!.DeleteAsync(node, lifetime.Token)) FileNotice = "删除已排队；每一项删除前都会核对类型和大小，变化则停止";
     }
@@ -276,6 +334,7 @@ public sealed partial class WorkspaceViewModel
 
     async Task ChangePermissionsAsync()
     {
+        if (NotInRoot("修改权限")) return;
         if (selectedNode is not { } node) return;
         if (node.IsLink) { FileNotice = "不修改链接的权限"; return; }
         var current = await actions!.InspectPermissionsAsync(node.Path, lifetime.Token);

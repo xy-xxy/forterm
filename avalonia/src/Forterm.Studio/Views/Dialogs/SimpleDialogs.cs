@@ -73,6 +73,52 @@ public sealed class SimpleDialog : Window
         return dialog.accepted;
     }
 
+    /// <summary>"上传文件夹": the way (compressed by default) and what becomes of the archive; null: cancelled.</summary>
+    public static async Task<Services.FolderUploadChoice?> ChooseFolderUploadAsync(Window? owner, Services.FolderUploadQuestion q)
+    {
+        static string Size(long bytes) => bytes >= 1L << 30 ? $"{bytes / (double)(1L << 30):0.0} GB" : bytes >= 1L << 20 ? $"{bytes / (double)(1L << 20):0.0} MB" : bytes >= 1024 ? $"{bytes / 1024.0:0.0} KB" : $"{bytes} B";
+        string group = "way-" + Guid.NewGuid().ToString("N"), after = "after-" + Guid.NewGuid().ToString("N");
+        RadioButton Choice(string groupName, string text, string detail, bool on, string? unavailable)
+        {
+            var content = new StackPanel { Spacing = 2 };
+            content.Children.Add(new TextBlock { Text = text, FontSize = 13 });
+            var hint = new TextBlock { Text = unavailable ?? detail, FontSize = 11.5, TextWrapping = TextWrapping.Wrap };
+            hint.Classes.Add("dim");
+            content.Children.Add(hint);
+            var button = new RadioButton { GroupName = groupName, Content = content, IsChecked = on && unavailable == null, IsEnabled = unavailable == null, Margin = new Thickness(0, 2) };
+            Avalonia.Automation.AutomationProperties.SetName(button, text);
+            return button;
+        }
+        string archive = q.Name + ".tar.gz";
+        var compressed = Choice(group, "压缩上传", $"在本机打包成 {archive}，作为一个文件上传到 {q.Directory}", true, null);
+        var each = Choice(group, "逐个文件上传", $"不压缩，在 {q.Directory} 下建 {q.Name}/，按目录结构一个一个上传", false, null);
+        var keep = Choice(after, "只上传压缩包，不解压", "需要时自己在终端里执行 tar -xzf " + archive + "；同名的文件夹已存在也可以上传", true, null);
+        var terminal = Choice(after, "上传后在终端里解压", "在这个会话的终端里输入 tar 解压并删除压缩包的命令，执行前再确认一次", false, q.NoTerminal);
+        var server = Choice(after, "上传后在服务器上自动解压", "用独立的命令通道执行 tar 解压并删除压缩包，不经过终端；有的堡垒机执行命令会断开整个连接", false, q.NoServer);
+        var afterPanel = new StackPanel { Spacing = 2, Margin = new Thickness(22, 0, 0, 0) };
+        foreach (var b in new[] { keep, terminal, server }) afterPanel.Children.Add(b);
+        compressed.IsCheckedChanged += (_, _) => afterPanel.IsEnabled = compressed.IsChecked == true;
+        var body = new StackPanel { Spacing = 6 };
+        body.Children.Add(new TextBlock { Text = $"上传“{q.Name}”到 {q.Directory}：{q.Files} 个文件（{Size(q.Bytes)}）、{q.Directories} 个子目录。" + (q.SkippedLinks > 0 ? $"\n跳过 {q.SkippedLinks} 个符号链接（不跟随）。" : ""), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6) });
+        if (q.Bytes >= 1L << 30)
+        {
+            var large = new TextBlock { Text = $"文件夹较大：压缩包要先在本机临时目录里打包（需要约 {Size(q.Bytes)} 的空间），再作为一个文件上传，一次传输最长 30 分钟。网络较慢时请选逐个文件上传。", FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6) };
+            large.Classes.Add("dim");
+            body.Children.Add(large);
+        }
+        body.Children.Add(compressed);
+        body.Children.Add(afterPanel);
+        body.Children.Add(each);
+        var note = new TextBlock { Text = "中途失败或取消时，已上传的部分保留在远程；不会覆盖远程已有的同名压缩包，也不会解压或逐个上传到已有的同名文件夹里。", FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
+        note.Classes.Add("dim");
+        body.Children.Add(note);
+        var dialog = new SimpleDialog("上传文件夹", body, "上传", false, null) { Width = 480 };
+        await DialogHost.ShowAsync(dialog, owner, CancellationToken.None);
+        if (!dialog.accepted) return null;
+        if (each.IsChecked == true) return new(Services.FolderUploadWay.FileByFile, Services.ArchiveAfter.Keep);
+        return new(Services.FolderUploadWay.Compressed, terminal.IsChecked == true ? Services.ArchiveAfter.Terminal : server.IsChecked == true ? Services.ArchiveAfter.Server : Services.ArchiveAfter.Keep);
+    }
+
     public static async Task<string?> PromptAsync(Window? owner, string title, string label, string initial)
     {
         var box = new TextBox { Text = initial, MaxLength = 255 };

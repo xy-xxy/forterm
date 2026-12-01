@@ -16,7 +16,8 @@ public sealed record BastionChoice(string Key, string Label, FortAccount Account
     public bool IsSaved => Login != null;
 }
 
-/// <summary>One machine of the "堡垒机" tab: the account to open it with (remembered per machine), and SSH / SFTP.</summary>
+/// <summary>One machine of the "堡垒机" tab: the account to open it with (remembered per machine), and SSH / SFTP, or for a
+/// Windows machine its remote desktop.</summary>
 public sealed class BastionAssetRow : ObservableObject
 {
     BastionChoice? choice;
@@ -29,6 +30,8 @@ public sealed class BastionAssetRow : ObservableObject
         choice = owner.Preferred(asset, Choices);
         SshCommand = new AsyncCommand(() => owner.OpenAsync(this, false), owner.Fail);
         SftpCommand = new AsyncCommand(() => owner.OpenAsync(this, true), owner.Fail);
+        DesktopCommand = new AsyncCommand(() => owner.OpenDesktopAsync(this), owner.Fail);
+        IsDesktop = owner.HasDesktops && asset.TypeId == FortPortal.WindowsType;
     }
 
     public FortAsset Asset { get; }
@@ -52,6 +55,13 @@ public sealed class BastionAssetRow : ObservableObject
     public FortAccount? Account => choice?.Account;
     public ICommand SshCommand { get; }
     public ICommand SftpCommand { get; }
+    /// <summary>A Windows machine (the portal's type of them) on a portal whose remote desktops are done: its remote desktop
+    /// instead of SSH and SFTP. On the portal with a tenant its row stays as it was.</summary>
+    public bool IsDesktop { get; }
+    public bool IsTerminal => !IsDesktop;
+    public ICommand DesktopCommand { get; }
+    /// <summary>What a double click opens: the terminal, or a Windows machine's remote desktop.</summary>
+    public ICommand OpenCommand => IsDesktop ? DesktopCommand : SshCommand;
 
     /// <summary>The kept logins changed: the list follows, the choice stays where it still exists.</summary>
     internal void Refresh()
@@ -187,6 +197,8 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
         set { if (Set(ref query, value ?? "") && IsLoggedIn) { searchDelay.Stop(); searchDelay.Start(); } }
     }
     public ObservableCollection<BastionAssetRow> Assets { get; } = new();
+    /// <summary>The portal logged into opens remote desktops (<see cref="FortPortal.HasDesktops"/>).</summary>
+    internal bool HasDesktops => portal?.HasDesktops == true;
     /// <summary>Logged in, nothing running, and the page (or the search) has no machine.</summary>
     public bool ShowNoAssets => loggedIn && !busy && Assets.Count == 0;
     public string NoAssetsText => Query.Trim().Length > 0 ? "没有找到符合的资产" : "这个账户在堡垒机上没有可访问的资产";
@@ -220,7 +232,8 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
         account = store.Find(account.Id) ?? account;
         string portalUrl = account.PortalUrl;
         if (!Uri.TryCreate(account.PortalUrl, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps) { Status = "账户里的门户地址必须是 https:// 开头"; return; }
-        if (account.TenantName.Trim().Length == 0 || account.Username.Length == 0) { Status = "请先在账户里填写租户和用户名"; return; }
+        if (account.Username.Length == 0) { Status = "请先在账户里填写用户名"; return; }
+        // A tenant chooses the portal whose login page asks for "租户名称"; without one, the portal whose page has none.
         IsBusy = true;
         Status = "正在登录…";
         byte[]? seed = null;
@@ -237,13 +250,14 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
             }
             seed = account.HasSeed && await credentials.AccountSecretAsync(account.Id, SeedKind, lifetime.Token) is { } s ? Totp.DecodeBase32(s) : null;
             var parameters = account.Parameters;
-            // The code is asked when the portal has been told to expect it: after the certificate, never before.
+            // The code is asked when the portal has been told to expect it: after the certificate, never before. Left empty,
+            // the login goes on with the password alone where the tenant offers that; cancelled (null), it stops.
             async Task<string?> Code(CancellationToken ct)
             {
                 if (seed != null) return Totp.Generate(seed, parameters, DateTimeOffset.UtcNow).Code;
-                var asked = await ui.AskCredentialsAsync(new CredentialChallenge(1, true, false, "手机 APP 上的 6 位动态口令", [new CredentialQuestion("动态口令", true)]), ct);
+                var asked = await ui.AskCredentialsAsync(new CredentialChallenge(1, true, false, "手机 APP 上的 6 位动态口令（不用动态口令时留空，只用用户名和密码登录）", [new CredentialQuestion("动态口令", true)]), ct);
                 StillOpen();
-                return asked is [{ Length: > 0 } typed] ? typed : null;
+                return asked is [var typed] ? typed : null;
             }
             string? pin = account.CertificatePin.Length > 0 ? account.CertificatePin : null;
             for (int attempt = 0; ; attempt++)
@@ -329,46 +343,74 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
         Status = $"正在打开 {asset.Name}…";
         try
         {
-            var ticket = await portal.OpenAsync(asset, chosen, files, AskTargetAsync, lifetime.Token);
+            var ticket = await portal.OpenAsync(asset, chosen, files, (a, f, ct) => AskTargetAsync(asset, choice, a, f, ct), lifetime.Token);
             StillOpen();
             Status = $"正在连接 {asset.Name}（{(files ? "SFTP" : "SSH")}）…";
             string outcome = await open(ticket, files, asset.Name);
             if (!disposed) Status = outcome;
         }
         finally { IsBusy = false; }
+    }
 
-        async Task<FortCredentials?> AskTargetAsync(FortAccount account, bool fixedName, CancellationToken ct)
+    /// <summary>Asks the portal for a one-time sid of a Windows machine's remote desktop and hands it to the bastion vendor's
+    /// own client, as the portal's page does (an isomp:// address; the client starts its remote desktop program). Studio
+    /// shows no desktop itself. Whether that client is on this computer is asked first, before anything is sent.</summary>
+    internal async Task OpenDesktopAsync(BastionAssetRow row)
+    {
+        if (IsBusy) return;
+        if (portal == null || !IsLoggedIn) { Status = "请先登录"; return; }
+        var asset = row.Asset;
+        var choice = row.Choice;
+        if (choice == null) { Status = $"{asset.Name} 没有可用的账号"; return; }
+        if (ui.DesktopClientMissing() is { } missing) { Status = missing; return; }
+        IsBusy = true;
+        Status = $"正在打开 {asset.Name} 的远程桌面…";
+        int locks = AppLock.Locks;
+        try
         {
-            string target = $"{asset.Name}（{asset.Ip}）";
-            // A kept login: its password from the credential store, nothing asked.
-            if (!fixedName && choice.Login is { } chosenLogin)
-            {
-                // As it is now: edited meanwhile, its new user goes with its password; removed, nothing kept is sent.
-                if (this.account.Logins.FirstOrDefault(l => l.Id == chosenLogin.Id) is { } login)
-                {
-                    string? kept = await credentials.AccountSecretAsync(login.Id, BastionLogin.SecretKind, ct);
-                    StillOpen();
-                    if (kept is { Length: > 0 }) return new FortCredentials(login.User, kept);
-                    target += $"（凭据“{login.Label}”的密码不在系统凭据中）";
-                }
-                else target += $"（凭据“{chosenLogin.Label}”已删除）";
-            }
-            var asked = fixedName
-                ? await ui.AskCredentialsAsync(new CredentialChallenge(1, false, false, $"{target}的账号 {account.Name} 需要填写密码", [new CredentialQuestion("密码", false)]), ct)
-                : await ui.AskCredentialsAsync(new CredentialChallenge(1, false, false, $"{target}的账号和密码", [new CredentialQuestion("账号", true), new CredentialQuestion("密码", false)]), ct);
+            var desktop = await portal.OpenDesktopAsync(asset, choice.Account, ui.ScreenSize(), (a, f, ct) => AskTargetAsync(asset, choice, a, f, ct), lifetime.Token);
             StillOpen();
-            try
-            {
-                return (fixedName, asked) switch
-                {
-                    (true, [{ Length: > 0 } p]) => new FortCredentials(account.Name, p),
-                    (false, [{ Length: > 0 } u, { Length: > 0 } p]) => new FortCredentials(u.Trim(), p),
-                    (_, null) => null,
-                    _ => throw new FortPortalException(fixedName ? "密码不能为空" : "账号和密码都不能为空"),
-                };
-            }
-            finally { if (asked != null) Array.Clear(asked); }
+            // Locked meanwhile: nothing is started behind the lock screen (the sid is used once; open it again).
+            if (AppLock.IsLocked || AppLock.Locks != locks) { Status = $"锁屏了，{asset.Name} 的远程桌面没有打开（请重新打开）"; return; }
+            string? failed = await ui.StartDesktopClientAsync(desktop.ClientAddress);
+            if (!disposed) Status = failed == null ? $"已交给堡垒机客户端打开 {asset.Name} 的远程桌面" : "没能启动堡垒机客户端：" + failed;
         }
+        finally { IsBusy = false; }
+    }
+
+    /// <summary>The target's own account and password, where the portal wants them: a kept login of "目标主机凭据" for the
+    /// <c>$user</c> account, otherwise asked; never kept.</summary>
+    async Task<FortCredentials?> AskTargetAsync(FortAsset asset, BastionChoice choice, FortAccount account, bool fixedName, CancellationToken ct)
+    {
+        string target = $"{asset.Name}（{asset.Ip}）";
+        // A kept login: its password from the credential store, nothing asked.
+        if (!fixedName && choice.Login is { } chosenLogin)
+        {
+            // As it is now: edited meanwhile, its new user goes with its password; removed, nothing kept is sent.
+            if (this.account.Logins.FirstOrDefault(l => l.Id == chosenLogin.Id) is { } login)
+            {
+                string? kept = await credentials.AccountSecretAsync(login.Id, BastionLogin.SecretKind, ct);
+                StillOpen();
+                if (kept is { Length: > 0 }) return new FortCredentials(login.User, kept);
+                target += $"（凭据“{login.Label}”的密码不在系统凭据中）";
+            }
+            else target += $"（凭据“{chosenLogin.Label}”已删除）";
+        }
+        var asked = fixedName
+            ? await ui.AskCredentialsAsync(new CredentialChallenge(1, false, false, $"{target}的账号 {account.Name} 需要填写密码", [new CredentialQuestion("密码", false)]), ct)
+            : await ui.AskCredentialsAsync(new CredentialChallenge(1, false, false, $"{target}的账号和密码", [new CredentialQuestion("账号", true), new CredentialQuestion("密码", false)]), ct);
+        StillOpen();
+        try
+        {
+            return (fixedName, asked) switch
+            {
+                (true, [{ Length: > 0 } p]) => new FortCredentials(account.Name, p),
+                (false, [{ Length: > 0 } u, { Length: > 0 } p]) => new FortCredentials(u.Trim(), p),
+                (_, null) => null,
+                _ => throw new FortPortalException(fixedName ? "密码不能为空" : "账号和密码都不能为空"),
+            };
+        }
+        finally { if (asked != null) Array.Clear(asked); }
     }
 
     async Task LogoutAsync()

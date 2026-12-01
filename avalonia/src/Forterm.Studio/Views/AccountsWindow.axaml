@@ -103,7 +103,7 @@
               <TextBlock Grid.Row="1" Classes="label" Text="门户地址" Margin="0,8,0,0"/>
               <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding EditUrl}" PlaceholderText="https://bastion.example" Margin="0,8,0,0" AutomationProperties.Name="门户地址"/>
               <TextBlock Grid.Row="2" Classes="label" Text="租户" Margin="0,8,0,0"/>
-              <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding EditTenant}" PlaceholderText="堡垒机登录页的“租户名称”；不登录堡垒机可留空" Margin="0,8,0,0" AutomationProperties.Name="租户"/>
+              <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding EditTenant}" PlaceholderText="堡垒机登录页的“租户名称”；登录页没有租户一栏的留空" Margin="0,8,0,0" AutomationProperties.Name="租户"/>
               <TextBlock Grid.Row="3" Classes="label" Text="用户名" Margin="0,8,0,0"/>
               <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding EditUser}" Margin="0,8,0,0" AutomationProperties.Name="用户名"/>
               <TextBlock Grid.Row="4" Classes="label" Text="密码" Margin="0,8,0,0"/>

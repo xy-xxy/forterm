@@ -105,6 +105,9 @@ public sealed class IdleKeeper
         }
     }
 
+    /// <summary>"root 模式": how long since the user last typed, and whether a line is begun (not ended by Enter or ^C).</summary>
+    public (TimeSpan SinceTyped, bool Unfinished) Typing { get { lock (gate) return (time.GetElapsedTime(typed), unfinished); } }
+
     /// <summary>The user has been away for longer than the session is to be kept.</summary>
     public bool IsOver(StudioPreferences p) => time.GetElapsedTime(Volatile.Read(ref typed)) >= TimeSpan.FromHours(p.IdleHours);
 

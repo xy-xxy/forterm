@@ -16,6 +16,9 @@ ENUMISH = re.compile(r'^[a-z_]{1,12}$')
 IPV4 = re.compile(r'(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])')
 HOSTISH = re.compile(r'(?<![\w.-])(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,63}(?![\w-])')
 LONG = re.compile(r'[A-Za-z0-9+/=_-]{16,}')
+BROWSER = {'accept', 'accept-encoding', 'accept-language', 'cache-control', 'connection', 'content-length', 'content-type', 'cookie', 'dnt', 'host',
+           'if-modified-since', 'if-none-match', 'origin', 'pragma', 'priority', 'referer', 'upgrade-insecure-requests', 'user-agent', 'upgrade',
+           'origin-agent-cluster', 'range', 'te', 'purpose'}
 STATIC = re.compile(r'\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|woff2?|ttf|eot|map|webp)(?:$|\?)', re.I)
 
 hosts = {}
@@ -132,7 +135,8 @@ def main(source, target):
         req, res = e['request'], e['response']
         if STATIC.search(req['url']) and res.get('status') in (200, 304): skipped[host_name(urllib.parse.urlsplit(req['url']).netloc)] += 1; continue
         lines = [f'{at(e):>8} ms  {req["method"]} {url_shape(req["url"])}  →  {res.get("status")}']
-        notable = [h['name'] for h in req.get('headers', []) if 'token' in h['name'].lower() or h['name'].lower() in ('authorization', 'x-requested-with', 'x-jms-org')]
+        # Names only: every header the browser does not add by itself (a portal's own, such as rd1/rd2 or a token).
+        notable = [h['name'] for h in req.get('headers', []) if not h['name'].startswith(':') and h['name'].lower() not in BROWSER and not h['name'].lower().startswith('sec-')]
         if notable: lines.append('           请求头（只列名字）：' + ', '.join(sorted(set(notable))))
         if req.get('cookies'): lines.append('           带的 Cookie：' + ', '.join(sorted({cookie_name(c['name']) for c in req['cookies']})))
         if (post := req.get('postData')) is not None:

@@ -208,6 +208,28 @@ class Server(paramiko.ServerInterface):
      if pid==b'4242':ch.sendall(b'');ch.send_exit_status(0)
      else:ch.send_stderr(b'kill: (%s) - Operation not permitted\n'%pid);ch.send_exit_status(1)
      ch.close();return
+    # FIXTURE_RUN_UNPACK=1: Studio's unpack of an uploaded folder (exactly its form) is done here, inside the fixture's root:
+    # the folder made (refused when the name is taken, also by a link), the archive unpacked and removed. No shell, so also
+    # on Windows; recorded in unpacks.
+    if os.getenv('FIXTURE_RUN_UNPACK')=='1' and b' tar -xzf ' in command:
+     import re,tarfile
+     q=r"'((?:[^']|'\\'')*)'"
+     m=re.fullmatch(r"cd -- "+q+r" && mkdir -- "+q+r" && tar -xzf "+q+r" && rm -f -- "+q,command.decode())
+     if not m or m.group(3)!=m.group(4):ch.send_stderr(b'unexpected unpack form\n');ch.send_exit_status(2);ch.close();return
+     un=lambda v:v.replace("'\\''","'")
+     where=Files.local(None,un(m.group(1)));name=os.path.join(where,un(m.group(2)));archive=os.path.join(where,un(m.group(3)))
+     with lock:counts.setdefault('unpacks',[]).append(un(m.group(2)))
+     if os.path.lexists(name):ch.send_stderr(("mkdir: cannot create directory '%s': File exists\n"%un(m.group(2))).encode());ch.send_exit_status(1);ch.close();return
+     try:
+      os.mkdir(name)
+      with tarfile.open(archive,'r:gz') as t:
+       members=t.getmembers()
+       for x in members:
+        if not (x.isfile() or x.isdir()) or x.name.startswith('/') or '..' in x.name.split('/'):raise ValueError('unsafe member '+x.name)
+       t.extractall(where,members)
+      os.remove(archive)
+     except Exception as e:ch.send_stderr(('tar: %s\n'%e).encode());ch.send_exit_status(2);ch.close();return
+     ch.send_exit_status(0);ch.close();return
     if os.getenv('FIXTURE_EXEC_SLOW')=='1':time.sleep(12)
     if os.getenv('FIXTURE_EXEC_FLOOD')=='1':ch.sendall(b'X'*(2*1024*1024))
     else:
@@ -248,7 +270,21 @@ def moved(old,new):
  for k in [k for k in modes if k==a or k.startswith(a+os.sep)]:modes[b+k[len(a):]]=modes.pop(k)
 def gone(path):
  if emulate:modes.pop(mode_key(path),None)
+# FIXTURE_HIDE_OPEN=1: the attributes of a file open for writing, asked by its path (stat, lstat), are a plain failure
+# "No such file" until it is closed (a bastion's upload failed so at the first such question, alpha.16). Such questions are
+# counted in openStats either way.
+writing=set()
+def hidden(local):return os.getenv('FIXTURE_HIDE_OPEN')=='1' and local in writing
 class Handle(paramiko.SFTPHandle):
+ written=False
+ def write(self,offset,data):
+  self.written=True
+  return super().write(offset,data)
+ writer=False
+ def close(self):
+  if self.writer:
+   with lock:writing.discard(self.path)
+  return super().close()
  def stat(self):return attributes(os.fstat(self.readfile.fileno()),self.path)
  def chattr(self,attr):
   try:
@@ -285,11 +321,29 @@ class FixtureSFTPServer(paramiko.SFTPServer):
    self.sock.close();return
   # FIXTURE_MKDIR_HANGUP=1: the file channel ends at "新建目录", without an answer (as a server that cannot take it).
   if kind==CMD_MKDIR and os.getenv('FIXTURE_MKDIR_HANGUP')=='1':self.sock.close();return
-  # FIXTURE_NO_FSTAT=1: attributes by handle (FSTAT, FSETSTAT) fail with the plain "failure" a bastion's SFTP gave.
+  # FIXTURE_NO_FSTAT=1: attributes by handle (FSTAT, FSETSTAT) fail with the plain "failure" a bastion's SFTP gave (counted
+  # in handleStats); =written: only for a handle something was written to (FSTAT answered at open, refused after the
+  # content, where alpha.15 failed). Every such question is counted in handleAsks.
   from paramiko.sftp import CMD_FSTAT,CMD_FSETSTAT
-  if kind in (CMD_FSTAT,CMD_FSETSTAT) and os.getenv('FIXTURE_NO_FSTAT')=='1':
-   with lock:counts['handleStats']=counts.get('handleStats',0)+1
-   self._send_status(request,paramiko.SFTP_FAILURE,'failure');return
+  from paramiko.sftp import CMD_STAT,CMD_LSTAT
+  if kind in (CMD_STAT,CMD_LSTAT):
+   at=msg.packet.tell();asked=msg.get_text();msg.packet.seek(at)
+   try:local=self.server.local(asked)
+   except Exception:local=None
+   if local in writing:
+    with lock:counts['openStats']=counts.get('openStats',0)+1
+   if local is not None and hidden(local):
+    with lock:counts['hiddenStats']=counts.get('hiddenStats',0)+1
+    self._send_status(request,paramiko.SFTP_FAILURE,'No such file');return
+  if kind in (CMD_FSTAT,CMD_FSETSTAT):
+   with lock:counts['handleAsks']=counts.get('handleAsks',0)+1
+   refuse=os.getenv('FIXTURE_NO_FSTAT')
+   if refuse=='written':
+    at=msg.packet.tell();handle=msg.get_binary();msg.packet.seek(at)
+    refuse='1' if getattr(self.file_table.get(handle),'written',False) else ''
+   if refuse=='1':
+    with lock:counts['handleStats']=counts.get('handleStats',0)+1
+    self._send_status(request,paramiko.SFTP_FAILURE,'failure');return
   if kind==CMD_REALPATH and (os.getenv('FIXTURE_DENY_REALPATH')=='1' or os.getenv('FIXTURE_UNSUPPORTED_REALPATH')=='1'):
    code=paramiko.SFTP_PERMISSION_DENIED if os.getenv('FIXTURE_DENY_REALPATH')=='1' else paramiko.SFTP_OP_UNSUPPORTED
    self._send_status(request,code);return
@@ -389,7 +443,11 @@ class Files(paramiko.SFTPServerInterface):
    new=not os.path.exists(self.local(path));fd=os.open(self.local(path),flags,0o600)
    if new:set_mode(self.local(path),0o600,fd)
    mode='r+b' if flags&os.O_RDWR else ('wb' if flags&os.O_WRONLY else 'rb');f=os.fdopen(fd,mode)
-   h=Handle(flags);h.readfile=f;h.writefile=f;h.path=self.local(path);return h
+   h=Handle(flags);h.readfile=f;h.writefile=f;h.path=self.local(path)
+   if flags&(os.O_WRONLY|os.O_RDWR):
+    h.writer=True
+    with lock:writing.add(h.path)
+   return h
   except OSError as e:return paramiko.SFTPServer.convert_errno(e.errno)
  def mkdir(self,path,attr):
   try:
@@ -497,6 +555,21 @@ for line in sys.stdin:
     if os.path.isfile(path) and not os.path.islink(path):
      with open(path,'rb') as f:found[os.path.relpath(path,root.name)]=hashlib.sha256(f.read()).hexdigest()
   print(json.dumps(found),flush=True)
+ if line.startswith('archive '):
+  # The members of a tar.gz under the root: name, kind, size, and the SHA-256 of a file's content.
+  import hashlib,tarfile
+  try:
+   with tarfile.open(os.path.join(root.name,line[8:].strip()),'r:gz') as t:
+    print(json.dumps([{'name':x.name,'kind':'dir' if x.isdir() else 'file' if x.isfile() else 'other','size':x.size,'mode':x.mode,'uid':x.uid,'gid':x.gid,'uname':x.uname,'gname':x.gname,'sha256':hashlib.sha256(t.extractfile(x).read()).hexdigest() if x.isfile() else ''} for x in t.getmembers()]),flush=True)
+  except Exception as e:print(json.dumps({'error':str(e)}),flush=True)
+ if line.startswith('chmod '):
+  # chmod <octal> <path under the root>; mode <path>: the permission bits as the fixture keeps them (POSIX, or emulated).
+  _,bits,rel=line.rstrip('\n').split(' ',2);path=os.path.join(root.name,rel)
+  set_mode(path,int(bits,8),None);print(json.dumps({'mode':int(bits,8)}),flush=True)
+ if line.startswith('mode '):
+  path=os.path.join(root.name,line[5:].rstrip('\n'))
+  print(json.dumps({'mode':attributes(os.lstat(path),path).st_mode&0o7777}),flush=True)
+ if line.startswith('mkdir '):os.makedirs(os.path.join(root.name,line[6:].strip()),exist_ok=True);print(json.dumps({'made':True}),flush=True)
  if line.strip()=='emit':
   for channel in list(shell_channels):
    try:channel.sendall(b'\r\nBACKGROUND OUTPUT\r\n')

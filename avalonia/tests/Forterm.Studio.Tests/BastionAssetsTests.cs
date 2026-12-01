@@ -110,6 +110,42 @@ public sealed class BastionAssetsTests
         Assert.True(assets.IsLoggedIn, assets.Status);
     }
 
+    /// <summary>An account without a tenant logs into the portal whose login page has none, asks for no code, and opens what
+    /// it hands out (the sid as the user, two apostrophes as the password, at the portal's address).</summary>
+    [AvaloniaFact]
+    public async Task AnAccountWithoutATenantLogsInWhereThePageHasNone()
+    {
+        using var ssh = LoopbackFixture.Ssh(new Dictionary<string, string> { ["FIXTURE_ACCEPT_USER"] = Sid, ["FIXTURE_ACCEPT_PASSWORD"] = "''" });
+        using var fort = LoopbackFixture.Fort(new Dictionary<string, string> { ["FORT_TENANTLESS"] = "1", ["FORT_SSH_PORT"] = ssh.Port.ToString(), ["FORT_SID"] = Sid });
+        using var h = new StudioHarness(new ScriptedInteraction(["root", "synthetic-target"]));
+        var account = (await Account(h, fort, pin: fort.Fingerprint)) with { TenantName = "", HasSeed = false };
+        h.Model.Accounts.Upsert(account);
+        var assets = Open(h, account);
+        await Pump(() => assets.IsLoggedIn && assets.Assets.Count > 0 && !assets.IsBusy);
+        Assert.True(assets.IsLoggedIn, assets.Status);
+        Assert.Empty(h.Interaction.Challenges);
+        Assert.Equal("无（登录页没有租户一栏）", h.Model.Bastions.Selected!.Tenant);
+        Assert.Equal("第 1 / 2 页，共 23 台", assets.PageText);
+        var row = assets.Assets[0];
+        row.SshCommand.Execute(null);
+        await Pump(() => h.Model.Workspaces.Any(w => w.Title == "synthetic-01" && w.IsConnected) && !assets.IsBusy);
+        Assert.True(h.Model.Workspaces.Single(w => w.Title == "synthetic-01").IsConnected, assets.Status);
+        row.Choice = row.Choices.Single(c => c.Key == "ask");
+        row.SftpCommand.Execute(null);
+        await Pump(() => h.Model.Workspaces.Count(w => w.Title == "synthetic-01") == 2 && h.Model.Workspaces.All(w => w.IsConnected) && !assets.IsBusy);
+        Assert.Equal([Sid, Sid], ssh.Stats().GetProperty("acceptedUsers").EnumerateArray().Select(u => u.GetString()));
+        var portal = fort.Stats();
+        Assert.Equal(["synthetic-user"], portal.GetProperty("userCodes").EnumerateArray().Select(u => u.GetString()));
+        Assert.Equal(["root"], portal.GetProperty("credentials").EnumerateArray().Select(u => u.GetString()));
+        Assert.Equal(2, portal.GetProperty("registered").GetArrayLength());
+        Assert.Empty(portal.GetProperty("badSignature").EnumerateArray());
+        Assert.Empty(portal.GetProperty("badToken").EnumerateArray());
+        assets.LogoutCommand.Execute(null);
+        await Pump(() => !assets.IsLoggedIn);
+        Assert.Equal(1, fort.Stats().GetProperty("logouts").GetInt32());
+        foreach (var w in h.Model.Workspaces.ToList()) h.Model.Close(w);
+    }
+
     /// <summary>What the portal says when it hands out no session reaches the window, and the login stays.</summary>
     [AvaloniaFact]
     public async Task ARowThatCannotOpenSaysWhy()
@@ -148,6 +184,34 @@ public sealed class BastionAssetsTests
         var stats = fort.Stats();
         Assert.Equal(1, stats.GetProperty("registered").GetArrayLength());
         Assert.Empty(stats.GetProperty("badToken").EnumerateArray());
+    }
+
+    /// <summary>The code is not needed (user, 2026-11-30): with no key kept, the question says it may be left empty, and left
+    /// empty the account logs in with user name and password alone; a cancel stops the login. An account without a tenant
+    /// is another vendor's portal, said plainly, and nothing is sent.</summary>
+    [AvaloniaFact]
+    public async Task TheCodeCanBeLeftEmpty()
+    {
+        using var fort = LoopbackFixture.Fort();
+        using var h = new StudioHarness(new ScriptedInteraction([""]));
+        var account = await Account(h, fort, fort.Fingerprint);
+        account = account with { HasSeed = false };
+        h.Model.Accounts.Upsert(account);
+        var opened = new List<(FortTicket, bool)>();
+        using var assets = Direct(h, account, opened);
+        await LogIn(assets);
+        Assert.Contains("留空", Assert.Single(h.Interaction.Challenges).Instruction);
+        Assert.Equal(["2"], fort.Stats().GetProperty("loginMethods").EnumerateArray().Select(m => m.GetString()));
+
+        assets.LogoutCommand.Execute(null);
+        await Pump(() => !assets.IsLoggedIn && !assets.IsBusy);
+        // Cancelled (no answer queued): not logged in.
+        assets.LoginCommand.Execute(null);
+        await Pump(() => !assets.IsBusy && h.Interaction.Challenges.Count == 2);
+        await Pump(() => !assets.IsBusy);
+        Assert.False(assets.IsLoggedIn);
+        Assert.Contains("没有输入动态口令", assets.Status);
+        Assert.Single(fort.Stats().GetProperty("loginMethods").EnumerateArray());
     }
 
     /// <summary>The certificate is confirmed once: logging in again in the same window takes the pin that was just kept. The
@@ -221,19 +285,29 @@ public sealed class BastionAssetsTests
         Assert.Equal(0, fort.Stats().GetProperty("logins").GetInt32());
     }
 
-    /// <summary>Without a tenant or an https address, logging in is not offered as if it could work.</summary>
+    /// <summary>Without an https address or a user name, logging in is not offered as if it could work; a tenant is not
+    /// needed (the portal whose login page has none, <see cref="TenantlessPortalTests"/>).</summary>
     [AvaloniaFact]
-    public void AnAccountWithoutATenantIsTold()
+    public void AnAccountWithoutAnHttpsAddressIsTold()
     {
         using var h = new StudioHarness();
-        var account = new BastionAccount { Name = "旧账户", PortalUrl = "https://bastion.example/", Username = "u" };
+        var account = new BastionAccount { Name = "旧账户", PortalUrl = "http://bastion.example/", Username = "u" };
         h.Model.Accounts.Upsert(account);
         h.Model.Home.AccountsCommand!.Execute(null);
         var accounts = h.Interaction.AccountsShown!;
         accounts.Selected = accounts.Accounts.Single();
         accounts.LoginCommand.Execute(null);
         Assert.False(h.Model.Home.IsBastionTab);
-        Assert.Contains("租户名称", accounts.Error);
+        Assert.Contains("https://", accounts.Error);
+        Assert.DoesNotContain("租户", accounts.Error);
+        h.Model.Home.ShowBastions();
+        Dispatcher.UIThread.RunJobs();
+        var row = Assert.Single(h.Model.Bastions.Items);
+        Assert.False(row.CanLogIn);
+        Assert.Equal("无（登录页没有租户一栏）", row.Tenant);
+        h.Model.Accounts.Upsert(account with { PortalUrl = "https://bastion.example/" });
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(Assert.Single(h.Model.Bastions.Items).CanLogIn);
         Assert.Throws<InvalidDataException>(() => AccountStore.Validate(account with { TenantName = "a&b" }));
         Assert.Throws<InvalidDataException>(() => AccountStore.Validate(account with { CertificatePin = "xyz" }));
     }

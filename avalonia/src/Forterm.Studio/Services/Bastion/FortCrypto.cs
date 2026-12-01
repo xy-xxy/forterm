@@ -76,11 +76,12 @@ public static class FortCrypto
         return Encrypt(new string(digits));
     }
 
-    /// <summary>encode64() of <c>snmpEncode.js</c>: base64 of the UTF-8, every third character followed by the one before it,
-    /// all reversed, and "+" written as "%2B" (the caller sends it as it is).</summary>
+    /// <summary>encode64() of <c>snmpEncode.js</c>: base64 of the script's own utf8Encode() (UTF-8 of each UTF-16 unit, so a
+    /// character outside the BMP is two 3-byte halves, not one 4-byte UTF-8 sequence), every third character followed by the
+    /// one before it, all reversed, and "+" written as "%2B" (the caller sends it as it is).</summary>
     public static string Encode64(string text)
     {
-        string b = Convert.ToBase64String(Encoding.UTF8.GetBytes(text.Replace("\r\n", "\n")));
+        string b = Convert.ToBase64String(ScriptUtf8(text.Replace("\r\n", "\n")));
         var e = new StringBuilder(b.Length + b.Length / 3 + 1);
         for (int i = 0; i < b.Length; i++)
         {
@@ -90,6 +91,20 @@ public static class FortCrypto
         var chars = e.ToString().ToCharArray();
         Array.Reverse(chars);
         return new string(chars).Replace("+", "%2B");
+    }
+
+    /// <summary>utf8Encode() of the portal's scripts: one to three bytes per UTF-16 unit.</summary>
+    static byte[] ScriptUtf8(string text)
+    {
+        var bytes = new List<byte>(text.Length * 3);
+        foreach (char ch in text)
+        {
+            int c = ch;
+            if (c < 128) bytes.Add((byte)c);
+            else if (c < 2048) { bytes.Add((byte)(c >> 6 | 192)); bytes.Add((byte)(c & 63 | 128)); }
+            else { bytes.Add((byte)(c >> 12 | 224)); bytes.Add((byte)(c >> 6 & 63 | 128)); bytes.Add((byte)(c & 63 | 128)); }
+        }
+        return bytes.ToArray();
     }
 
     /// <summary>SM3 (GB/T 32905-2016) of the UTF-8 of <paramref name="text"/>, lower-case hex.</summary>

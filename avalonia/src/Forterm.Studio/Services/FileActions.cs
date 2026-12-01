@@ -109,9 +109,9 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
         return queued;
     }
 
-    sealed record LocalTree(List<string> Directories, List<(string Relative, string Local, long Length)> Files, int Skipped);
+    internal sealed record LocalTree(List<string> Directories, List<(string Relative, string Local, long Length)> Files, int Skipped);
 
-    static LocalTree PlanLocal(string root)
+    internal static LocalTree PlanLocal(string root)
     {
         var tree = new LocalTree(new(), new(), 0);
         int skipped = 0;
@@ -133,15 +133,23 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
         return tree with { Skipped = skipped };
     }
 
-    /// <summary>Creates <c>remoteDirectory/folderName</c> (must not exist) and uploads the tree into it.</summary>
-    public async Task<bool> UploadFolderAsync(string remoteDirectory, string localFolder, CancellationToken ct)
+    /// <summary>"上传文件夹", as the user chooses: packed into <c>folderName.tar.gz</c> (the default) and uploaded as one file,
+    /// then kept, unpacked by a command typed into the terminal (<paramref name="typeIntoTerminal"/>, which asks first), or
+    /// unpacked on a command channel; or file by file into <c>remoteDirectory/folderName</c>. The archive must not exist
+    /// remotely, nor the folder where it is made (file by file, or unpacked).</summary>
+    public async Task<bool> UploadFolderAsync(string remoteDirectory, string localFolder, CancellationToken ct, Action<string>? typeIntoTerminal = null)
     {
         string name = ValidName(Path.GetFileName(Path.TrimEndingDirectorySeparator(localFolder)));
         var tree = await Task.Run(() => PlanLocal(localFolder), ct);
-        if (await ExistsAsync(remoteDirectory, name, ct)) throw new IOException($"{Join(remoteDirectory, name)} 已存在；为避免覆盖，请先改名或删除后再上传");
         long total = tree.Files.Sum(f => f.Length);
-        string skipped = tree.Skipped > 0 ? $"\n跳过 {tree.Skipped} 个符号链接（不跟随）。" : "";
-        if (!await ui.ConfirmAsync("上传文件夹", $"上传“{name}”到 {remoteDirectory}：{tree.Files.Count} 个文件（{Size(total)}）、{tree.Directories.Count} 个子目录。{skipped}\n中途失败或取消时，已上传的部分保留在远程。", "上传", danger: false)) return false;
+        bool plainDirectory = !remoteDirectory.Any(char.IsControl);
+        var choice = await ui.ChooseFolderUploadAsync(new FolderUploadQuestion(name, remoteDirectory, tree.Files.Count, tree.Directories.Count, total, tree.Skipped,
+            typeIntoTerminal == null ? "这个会话没有可以输入命令的终端" : plainDirectory ? null : "目录名含控制字符，不输入到终端",
+            shell == null ? "这个会话不能在服务器上执行命令（FTP）" : plainDirectory ? null : "目录名含控制字符"));
+        if (choice == null) return false;
+        if ((choice.Way == FolderUploadWay.FileByFile || choice.After != ArchiveAfter.Keep) && await ExistsAsync(remoteDirectory, name, ct))
+            throw new IOException($"{Join(remoteDirectory, name)} 已存在；为避免覆盖，请先改名或删除后再上传");
+        if (choice.Way == FolderUploadWay.Compressed) return await UploadPackedAsync(remoteDirectory, localFolder, name, tree, choice.After, typeIntoTerminal, ct);
         string root = Join(remoteDirectory, name);
         Enqueue(TransferKind.Upload, name + "/", remoteDirectory, async (progress, ct2) =>
         {
@@ -167,6 +175,113 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
             }
         }, remoteDirectory);
         return true;
+    }
+
+    /// <summary>The command that unpacks <paramref name="archive"/> in <paramref name="directory"/> into <paramref name="name"/>:
+    /// the folder is made first, so nothing of that name may be there (not even a link) and nothing that appears meanwhile is
+    /// merged into or written through; the archive is removed only after a successful unpack.</summary>
+    internal static string UnpackCommand(string directory, string name, string archive) =>
+        $"cd -- {Quote(directory)} && mkdir -- {Quote(name)} && tar -xzf {Quote(archive)} && rm -f -- {Quote(archive)}";
+
+    async Task<bool> UploadPackedAsync(string remoteDirectory, string localFolder, string name, LocalTree tree, ArchiveAfter after, Action<string>? typeIntoTerminal, CancellationToken ct)
+    {
+        string archive = ValidName(name + ".tar.gz");
+        if (await ExistsAsync(remoteDirectory, archive, ct)) throw new IOException($"{Join(remoteDirectory, archive)} 已存在；为避免覆盖，请先改名或删除后再上传");
+        if (after == ArchiveAfter.Terminal && typeIntoTerminal == null || after == ArchiveAfter.Server && shell == null) throw new NotSupportedException("这个会话不能这样解压");
+        if (after != ArchiveAfter.Keep && remoteDirectory.Any(char.IsControl)) throw new IOException("目录名含控制字符，不解压");
+        if (after == ArchiveAfter.Server && Commands is { } commands && !await commands.AllowAsync("解压", "tar 解压命令")) return false;
+        string unpack = UnpackCommand(remoteDirectory, name, archive);
+        var session = shell;
+        Enqueue(TransferKind.Upload, archive, remoteDirectory, async (progress, t) =>
+        {
+            ForgetOldPacks();
+            string folder = Path.Combine(Path.GetTempPath(), "forterm-pack-" + Guid.NewGuid().ToString("N")[..12]);
+            Directory.CreateDirectory(folder);
+            try
+            {
+                string packed = Path.Combine(folder, archive);
+                // Packed whole before it goes up: room for about the folder's size (tar headers included).
+                long need = tree.Files.Sum(f => f.Length) + (tree.Files.Count + tree.Directories.Count + 4) * 1024L;
+                if (FreeSpace(folder) is { } free && free < need) throw new IOException($"本机临时目录 {Path.GetTempPath()} 空间不足：打包需要约 {Size(need)}，可用 {Size(free)}；请改为逐个文件上传");
+                await PackAsync(localFolder, name, tree, packed, progress, t);
+                await UploadNewCoreAsync(remoteDirectory, packed, progress, t);
+            }
+            finally { try { Directory.Delete(folder, true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } }
+            if (after == ArchiveAfter.Server)
+            {
+                progress.Report(new(0, null, "服务器解压中"));
+                Commands?.Opening();
+                var result = await session!.ExecAsync(unpack, TimeSpan.FromMinutes(10), t, 256 * 1024);
+                string said = SshErrors.Clean(result.Error.Trim());
+                if (result.ExitStatus != 0) throw new IOException($"已上传 {archive}，解压没有完成：" + WorkspaceViewModel.Short(said.Length > 0 ? said : "退出码 " + result.ExitStatus) + $"（{Join(remoteDirectory, name)} 已存在时不会解压）");
+            }
+            // Asked in the window, without holding the queue.
+            else if (after == ArchiveAfter.Terminal) typeIntoTerminal!(unpack);
+        }, remoteDirectory);
+        return true;
+    }
+
+    static long? FreeSpace(string folder)
+    {
+        try { return new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace; }
+        catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>Packing folders left behind by a run that ended without removing its own (a day old or more).</summary>
+    static void ForgetOldPacks()
+    {
+        try
+        {
+            foreach (string old in Directory.EnumerateDirectories(Path.GetTempPath(), "forterm-pack-*"))
+                if (Directory.GetLastWriteTimeUtc(old) < DateTime.UtcNow.AddDays(-1) && new DirectoryInfo(old).LinkTarget == null) Directory.Delete(old, true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    /// <summary>The folder as the file-by-file way would send it (links skipped), packed locally into a tar.gz whose entries
+    /// are under <c>name/</c>. Each directory and file is checked as it is packed, as file by file checks them: no link or
+    /// special file (also one put there since the folder was planned), and a file that changes while it is read stops it.
+    /// Entries carry no owner of this machine (uid and gid 0, no names), so the files belong to whoever unpacks them, as
+    /// uploaded files belong to the login; directories 0755, files their own mode without write for group and others (0644
+    /// on Windows).</summary>
+    internal static async Task PackAsync(string localFolder, string name, LocalTree tree, string archive, IProgress<TransferProgress> progress, CancellationToken ct)
+    {
+        const System.Formats.Tar.TarEntryType Folder = System.Formats.Tar.TarEntryType.Directory, Plain = System.Formats.Tar.TarEntryType.RegularFile;
+        const UnixFileMode Open = (UnixFileMode)0b111_101_101, Readable = (UnixFileMode)0b110_100_100, Bits = (UnixFileMode)0b111_101_101;
+        static LocalStamp Checked(string path, bool directory) =>
+            LocalStamp.Read(path) is { } stamp && stamp.Directory == directory ? stamp : throw new IOException($"本地{(directory ? "目录" : "文件")}“{Path.GetFileName(path)}”已不存在或已变化，未上传");
+        long total = tree.Files.Sum(f => f.Length), done = 0;
+        progress.Report(new(0, total, "本机打包中"));
+        static System.Formats.Tar.PaxTarEntry Entry(System.Formats.Tar.TarEntryType kind, string entryName, string local, UnixFileMode mode) =>
+            new(kind, entryName) { Mode = mode, Uid = 0, Gid = 0, ModificationTime = File.GetLastWriteTimeUtc(local) };
+        await using var file = new FileStream(archive, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+        await using (var gzip = new System.IO.Compression.GZipStream(file, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+        await using (var tar = new System.Formats.Tar.TarWriter(gzip, System.Formats.Tar.TarEntryFormat.Pax, leaveOpen: true))
+        {
+            Checked(localFolder, directory: true);
+            await tar.WriteEntryAsync(Entry(Folder, name + "/", localFolder, Open), ct);
+            foreach (string dir in tree.Directories)
+            {
+                string local = Path.Combine(localFolder, dir.Replace('/', Path.DirectorySeparatorChar));
+                Checked(local, directory: true);
+                await tar.WriteEntryAsync(Entry(Folder, name + "/" + dir + "/", local, Open), ct);
+            }
+            foreach (var f in tree.Files)
+            {
+                ct.ThrowIfCancellationRequested();
+                Checked(Path.GetDirectoryName(f.Local)!, directory: true);
+                var before = Checked(f.Local, directory: false);
+                await using var content = new FileStream(f.Local, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+                var entry = Entry(Plain, name + "/" + f.Relative, f.Local, OperatingSystem.IsWindows() ? Readable : File.GetUnixFileMode(content.SafeFileHandle) & Bits);
+                if (content.Length != before.Length) throw new IOException($"本地文件“{f.Relative}”在打包时变化，未上传");
+                entry.DataStream = content;
+                await tar.WriteEntryAsync(entry, ct);
+                if (Checked(f.Local, directory: false) != before || content.Position != before.Length) throw new IOException($"本地文件“{f.Relative}”在打包时变化，未上传");
+                done += before.Length;
+                progress.Report(new(done, total, "本机打包中"));
+            }
+        }
+        await file.FlushAsync(ct);
     }
 
     async Task UploadNewCoreAsync(string remoteDirectory, string local, IProgress<TransferProgress> progress, CancellationToken ct)
@@ -559,12 +674,21 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
     /// <summary>"下载到桌面": no picker; a free name is chosen so nothing on the desktop is replaced.</summary>
     public async Task<string?> DownloadToDesktopAsync(FileNodeViewModel node, CancellationToken ct)
     {
-        string chosen = Appearance.Current.DownloadFolder, folder = chosen.Length > 0 ? chosen : DesktopDirectory;
-        if (folder.Length == 0 || !Directory.Exists(folder)) throw new IOException(chosen.Length > 0 ? $"找不到默认下载目录 {chosen}，请在系统配置中修改" : "找不到本机桌面目录");
+        string folder = DownloadHereFolder();
         if (node.IsDirectory && !node.IsLink) return await DownloadFolderAsync(node, folder, ct) ? LocalChild(folder, node.Name) : null;
         string target = FreeName(folder, LocalName(node.Name));
         return await DownloadFileAsync(node, target, ct) ? target : null;
     }
+
+    string DownloadHereFolder()
+    {
+        string chosen = Appearance.Current.DownloadFolder, folder = chosen.Length > 0 ? chosen : DesktopDirectory;
+        if (folder.Length == 0 || !Directory.Exists(folder)) throw new IOException(chosen.Length > 0 ? $"找不到默认下载目录 {chosen}，请在系统配置中修改" : "找不到本机桌面目录");
+        return folder;
+    }
+
+    /// <summary>Where "下载到桌面" puts a file of this name: a free name in that folder.</summary>
+    public string DownloadHereTarget(string name) => FreeName(DownloadHereFolder(), LocalName(name));
 
     static string FreeName(string folder, string name)
     {
