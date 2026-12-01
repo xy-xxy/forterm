@@ -2,7 +2,7 @@
 
 用户 12-01 看过 alpha.23 的“命令提示”后要求：候选列表“改成按下键来选择”，不再用左键点击。
 
-上一版是 `docs/STUDIO-ALPHA23-DELIVERY.md`（命令提示）。alpha.23 和本版都没有提交、推送，等用户通知。
+上一版是 `docs/STUDIO-ALPHA23-DELIVERY.md`（命令提示）。12-01 用户说“提交 推送 发行版”：alpha.23 和本版一起提交推送（`331852d`），Windows CI 通过后发行为 GitHub 预发行版 `studio-v0.4.0-alpha.24`（https://github.com/xy-xxy/forterm/releases/tag/studio-v0.4.0-alpha.24），附安装包、ZIP 和 `SHA256SUMS.txt`；下载回来逐个核对过 SHA256。
 
 ## 改了什么
 
@@ -52,7 +52,7 @@
   - 输出里没有密码。
 - **打包产物**：ZIP 共 290 个文件，与发布目录的 247 个文件和 43 个许可证文件逐字节一致；安装包含 290 个文件。
 - **新改动扫描**：没有真实地址、令牌或私钥。
-- **没有运行**：Windows CI（没有推送）。
+- **Windows CI**：Windows CI（run 46626860323，提交 `331852d`，alpha.23 与 alpha.24 一起）全部通过：Studio 测试 741 项通过、22 项跳过（共 763 项；跳过的是 Windows 上没有 sh / OpenSSH sftp-server 的测试），入口链、隐藏启动、安装/升级/卸载、三种真实窗口检查都通过。
 
 ## 产物
 
@@ -73,5 +73,5 @@
 - **列表显示时，↓ 不再交给 shell。** 平时在 shell 里很少用 ↓，但如果你在翻历史的途中正好出现了列表，↓ 会先进入列表。
 - **alpha.23 里的其他未验证项照旧**：
   - 输入法组字时的表现；
-  - Windows 上的表现；
+  - Windows 实机上的表现（只有 CI 虚拟机）；
   - 少数提示符认不出来。
