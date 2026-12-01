@@ -72,7 +72,11 @@ internal sealed class LoopbackFixture : IDisposable
 
     LoopbackFixture(string script, IDictionary<string, string>? environment)
     {
-        var start = new ProcessStartInfo(Paths.Python) { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        // UTF-8 both ways, also on Windows, where both ends would otherwise use the console's code page: commands name
+        // files such as "工程", and a name the fixture cannot decode ends it ("fixture exited", alpha.17's first CI run).
+        var utf8 = new System.Text.UTF8Encoding(false);
+        var start = new ProcessStartInfo(Paths.Python) { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardInputEncoding = utf8, StandardOutputEncoding = utf8, StandardErrorEncoding = utf8 };
+        start.Environment["PYTHONIOENCODING"] = "utf-8";
         start.ArgumentList.Add(Path.Combine(Paths.Root, "tooling", script));
         if (environment != null) foreach (var (k, v) in environment) start.Environment[k] = v;
         process = Process.Start(start)!;
