@@ -6,7 +6,8 @@ find has no -printf (macOS, busybox). Put on PATH as "find" only in tests. It do
   find DIR -mindepth 1 -maxdepth 1 -printf '%y\\t%s\\t%T@\\t%f\\0'   (one record per entry of DIR, links not followed)
 
 with GNU's meaning of %y (d f l p s c b), %s (size), %T@ (seconds since 1970 with ten decimals), %f (the name) and the
-escapes \\t and \\0. Anything else is refused with exit 1, as an unknown option is.
+escapes \\t and \\0. Any other -printf is refused with exit 1, as an unknown option is. Everything else (root mode's
+folder commands since alpha.25 use plain POSIX find with -print0) is the system's own find.
 """
 import os, stat, sys
 
@@ -41,4 +42,7 @@ if len(args) == 7 and args[1:6] == ['-mindepth', '1', '-maxdepth', '1', '-printf
     for name in names:
         sys.stdout.buffer.write(render(fmt, os.path.join(directory, name), name))
     sys.exit(0)
-sys.stderr.write('find: this stand-in only knows what Studio root mode sends\n'); sys.exit(1)
+if '-printf' in args: sys.stderr.write('find: this stand-in only knows the -printf that Studio root mode sends\n'); sys.exit(1)
+for real in ('/usr/bin/find', '/bin/find'):
+    if os.path.exists(real): os.execv(real, [real] + args)
+sys.stderr.write('find: no system find\n'); sys.exit(1)

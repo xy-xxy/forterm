@@ -97,7 +97,7 @@ public sealed class DialogInteraction(Func<Window?> owner) : IStudioInteraction
 
     public string? DesktopClientMissing()
     {
-        if (!OperatingSystem.IsWindows()) return "远程桌面要交给堡垒机的客户端（IsompSSO）打开，只能在 Windows 上用";
+        if (!OperatingSystem.IsWindows()) return "远程桌面和 VNC 都要交给堡垒机的客户端（IsompSSO）打开，只能在 Windows 上用";
         // What its isomp.reg / isomp.bat register: isomp\shell\open\command → "…\sso.exe" "%1".
         try
         {
@@ -105,7 +105,7 @@ public sealed class DialogInteraction(Func<Window?> owner) : IStudioInteraction
             if (command?.GetValue("") is string { Length: > 0 }) return null;
         }
         catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { }
-        return "这台电脑上没有装堡垒机的客户端（IsompSSO，堡垒机网页上可以下载），远程桌面要交给它打开";
+        return "这台电脑上没有装堡垒机的客户端（IsompSSO，堡垒机网页上可以下载），远程桌面和 VNC 都要交给它打开";
     }
 
     public Task<string?> StartDesktopClientAsync(string address) => Dispatcher.UIThread.InvokeAsync<string?>(() =>

@@ -100,13 +100,10 @@
   </UserControl.Styles>
 
   <DockPanel Background="{DynamicResource St.Panel}">
-    <!-- Protocol tabs + import/export -->
+    <!-- Protocol tabs + import/export (bastion accounts are managed in the "堡垒机" tab: user 2026-12-02) -->
     <Border DockPanel.Dock="Top" Height="38" BorderBrush="{DynamicResource St.Line}" BorderThickness="0,0,0,1">
       <DockPanel Margin="14,0,12,0">
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-          <Button Classes="link dim" Command="{Binding AccountsCommand}" AutomationProperties.Name="堡垒机账户">
-            <StackPanel Orientation="Horizontal" Spacing="5"><c:StrokeIcon Data="{StaticResource Icon.Key}" Width="12" Height="12"/><TextBlock Text="堡垒机账户" VerticalAlignment="Center"/></StackPanel>
-          </Button>
           <Button Classes="link dim" Command="{Binding ImportCommand}" AutomationProperties.Name="导入连接">
             <StackPanel Orientation="Horizontal" Spacing="5"><c:StrokeIcon Data="{StaticResource Icon.Import}" Width="12" Height="12"/><TextBlock Text="导入" VerticalAlignment="Center"/></StackPanel>
           </Button>

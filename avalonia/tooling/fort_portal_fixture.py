@@ -40,6 +40,14 @@ userLoginMethod ("0"; $aduser goes on without a question only after an AD login:
 "rdpVersions", "rdpCodes" and "desktops". More FORT_FAIL values: "no-rdp" (the machine offers
 no RDP), "rdp-protocol" (the session's protocol is SSH), "rdp-target" (its address has a space), "saved-rdp"
 (get_saved_rdp does not succeed).
+
+FORT_VNC=1 (tenantless) gives the Linux machines the clients and protocols recorded 2026-12-02 (Xshell, vnc, Xftp; SSH2,
+TELNET, FTP, SFTP, VNC) and the accounts $user(local) and $anonymous too; without it they offer no VNC. sso/get_sso_graphic from the "vnc" client (1000000000023) then checks
+the page's getSsoVncData: the calls since get_rdp_version right before the machine's clients (no is_no_pass), the fields in
+order, account and password only for $user and $user(local) and each URL-encoded twice (an empty account allowed, as the
+page's question allows it), "undefined" for both otherwise. Recorded in "vncs". FORT_FAIL "vnc-client" (VNC offered, its
+client not), "no-clients" (an empty list of clients), "vnc-protocol" (the session is RDP), "vnc-target" (its address has a
+space). The remote desktop's getSsoVncData is checked for the double encoding too.
 """
 import base64, datetime, hashlib, hmac, http.server, json, os, secrets, ssl, struct, sys, tempfile, threading, time, urllib.parse
 from cryptography import x509
@@ -64,7 +72,7 @@ WEAK_LIST = ('function Map(){}function getPassword(u){var t=u.replace(/;:;/g,"aa
 NAMES = {'2': '2-用户名+密码(默认方式)', '34': '34-用户名+密码+手机APP动态口令', '8': '8-LDAP'}
 lock = threading.Lock()
 stats = {'codes': [], 'loginMethods': [], 'calls': [], 'unsigned': [], 'badSignature': [], 'badToken': [], 'logins': 0, 'logouts': 0, 'registered': [], 'targets': [], 'userAgents': [], 'noPass': [], 'userCodes': [], 'credentials': [], 'strangers': [],
-         'rdpVersions': 0, 'rdpCodes': [], 'desktops': []}
+         'rdpVersions': 0, 'rdpCodes': [], 'desktops': [], 'vncs': []}
 session = {'cookie': None, 'logged': False, 'access': None, 'action': None, 'form': None}
 ASSETS = [
     {'fortResourceId': 'res%021d' % i, 'fortResourceName': f'synthetic-{i:02d}', 'fortResourceIp': f'192.0.2.{i}', 'fortResourceIps': '',
@@ -77,6 +85,11 @@ if TENANTLESS:
     PRESET = {'acc': 'root', 'dom': 'corp\\admin'}
 WINDOWS = '1000000000024'
 TYPED = ('$user', '$user(local)', '$anonymous')
+VNC = os.getenv('FORT_VNC') == '1' and TENANTLESS
+VNC_TYPED = ('$user', '$user(local)')
+if VNC:
+    # Every way the page's VNC branch takes an account: $user(local) asks too, $anonymous does not.
+    for i, a in enumerate(ASSETS, 1): a['fortAccounts'] += f'|;|loc{i:021d}|:|$user(local)|;|ano{i:021d}|:|$anonymous'
 if os.getenv('FORT_WINDOWS') == '1':
     for i in range(31, 34):
         names = [('acc', 'Administrator'), ('usr', '$user'), ('dom', 'corp/admin'), ('ads', '$aduser'), ('loc', '$user(local)'), ('ano', '$anonymous')]
@@ -136,6 +149,13 @@ def unsign(text):
 
 def sm3(text):
     h = hashes.Hash(hashes.SM3()); h.update(text.encode()); return h.finalize().hex()
+
+JS_SAFE = "-_.!~*'()"
+def twice(value):
+    """Whether a field is encodeURIComponent(encodeURIComponent(x)) of the x it decodes to, as the page sends account and
+    password (a value encoded once, or not at all, decodes to something that does not encode back to it)."""
+    x = urllib.parse.unquote(urllib.parse.unquote(value))
+    return urllib.parse.quote(urllib.parse.quote(x, safe=JS_SAFE), safe=JS_SAFE) == value
 
 def decode64(text):
     """The inverse of the portal's encode64 (reversed; every third followed by the one before; base64)."""
@@ -395,6 +415,7 @@ class Portal(http.server.BaseHTTPRequestHandler):
     def t_sso_get_sso_graphic(self, form, q, raw):
         if not self.need(): return
         fields = dict(p.split('=', 1) for p in raw.split('&') if '=' in p)
+        if fields.get('fortSsoVoQuery.fortClientToolId') == '1000000000023': return self.vnc_graphic(fields)
         resource = next((a for a in ASSETS if a['fortResourceId'] == fields.get('fortSsoVoQuery.fortResoureceId')), None)
         if resource is None or resource['fortResourceTypeId'] != WINDOWS or fields.get('fortSsoVoQuery.fortIp') != '127.0.0.1' or fields.get('selectResourceIp') != resource['fortResourceIp']:
             return self.json({'errorMessage': '资源不对'})
@@ -421,6 +442,7 @@ class Portal(http.server.BaseHTTPRequestHandler):
                 return self.json({'errorMessage': '字段不对'})
             width, _, height = fields['fortSsoVoQuery.resolution'].partition('*')
             if not (width.isdigit() and height.isdigit()): return self.json({'errorMessage': '分辨率不对'})
+            if not (twice(fields['ssoAccount']) and twice(fields['ssoPwd'])): return self.json({'errorMessage': '编码不对'})
             user = decode64(urllib.parse.unquote(urllib.parse.unquote(fields['ssoAccount'])))
             password = decode64(urllib.parse.unquote(urllib.parse.unquote(fields['ssoPwd'])))
             with lock: stats['credentials'].append(user)
@@ -438,6 +460,46 @@ class Portal(http.server.BaseHTTPRequestHandler):
                                              'fortResourceIp': target, 'fortOperationsProtocolId': '1000000000002' if FAIL == 'rdp-protocol' else '1000000000008',
                                              'fortOperationsProtocolName': 'RDP', 'fortOperationsProtocolPort': '3389', 'fortAccountId': account, 'fortAccountName': name,
                                              'fortAccountPassword': '', 'fortIp': '127.0.0.1', 'fortRdpConsole': None}, 'success': 'success'})
+
+    def vnc_graphic(self, fields):
+        """The page's getSsoVncData from its "vnc" client, as recorded 2026-12-02 on a Linux machine."""
+        resource = next((a for a in ASSETS if a['fortResourceId'] == fields.get('fortSsoVoQuery.fortResoureceId')), None)
+        if (resource is None or not VNC or resource['fortResourceTypeId'] == WINDOWS or fields.get('fortSsoVoQuery.fortIp') != '127.0.0.1'
+                or fields.get('selectResourceIp') != resource['fortResourceIp']):
+            return self.json({'errorMessage': '资源不对'})
+        account = fields.get('fortSsoVoQuery.fortAccountId', '')
+        names = accounts_of(resource)
+        if account not in names:
+            with lock: stats['strangers'].append(account)
+            return self.json({'success': 'success'})
+        name = names[account]
+        typed = name in VNC_TYPED
+        calls = stats['calls']
+        start = len(calls) - 1 - calls[::-1].index('POST sso/get_operator_client_by_resource') if 'POST sso/get_operator_client_by_resource' in calls else 0
+        # get_rdp_version for this open (Studio asks it each time, right before the clients).
+        if calls[start - 1:] != ['POST sso/get_rdp_version', 'POST sso/get_operator_client_by_resource', 'POST equipment/get_super_ip', 'POST sso/get_sso_graphic'] or start == 0:
+            return self.json({'errorMessage': '顺序不对'})
+        common = ['fortSsoVoQuery.fortResoureceId', 'fortSsoVoQuery.fortAccountId', 'fortSsoVoQuery.fortIp', 'fortSsoVoQuery.fortClientToolId', 'fortSsoVoQuery.clientId']
+        if (list(fields) != common + ['ssoPwd', 'ssoAccount', 'selectResourceIp', 'isConsole', 'vip', 'fortSsoVoQuery.resolution'] or fields['isConsole'] != '0'
+                or fields['fortSsoVoQuery.clientId'] != '1000000000023' or fields['vip'] != VIP):
+            return self.json({'errorMessage': '字段不对'})
+        width, _, height = fields['fortSsoVoQuery.resolution'].partition('*')
+        if not (width.isdigit() and height.isdigit()): return self.json({'errorMessage': '分辨率不对'})
+        if typed:
+            if not ((fields['ssoAccount'] == '' or twice(fields['ssoAccount'])) and twice(fields['ssoPwd'])): return self.json({'errorMessage': '编码不对'})
+            user = decode64(urllib.parse.unquote(urllib.parse.unquote(fields['ssoAccount']))) if fields['ssoAccount'] else ''
+            password = decode64(urllib.parse.unquote(urllib.parse.unquote(fields['ssoPwd']))) if fields['ssoPwd'] else ''
+            with lock: stats['credentials'].append(user)
+            if user not in (TARGET_USER, '') or password != TARGET_PASSWORD: return self.json({'errorMessage': '目标账号或密码错误'})
+        elif (fields['ssoAccount'], fields['ssoPwd']) != ('undefined', 'undefined'):
+            return self.json({'errorMessage': '字段不对'})
+        with lock: stats['vncs'].append({'resource': resource['fortResourceName'], 'account': account, 'typed': typed, 'resolution': fields['fortSsoVoQuery.resolution']})
+        target = resource['fortResourceIp'] + (' x' if FAIL == 'vnc-target' else '')
+        return self.json({'fortSsoVoQuery': {'sid': SID, 'subSid': None, 'fortResoureceId': resource['fortResourceId'], 'fortResourceName': resource['fortResourceName'],
+                                             'fortResourceTypeId': resource['fortResourceTypeId'], 'fortResourceTypeName': resource['fortResourceTypeName'], 'fortResourceIp': target,
+                                             'fortOperationsProtocolId': '1000000000008' if FAIL == 'vnc-protocol' else '1000000000007', 'fortOperationsProtocolName': 'VNC',
+                                             'fortOperationsProtocolPort': '5901', 'fortClientToolId': None, 'fortAccountId': account, 'fortAccountName': name,
+                                             'fortAccountPassword': '', 'fortIp': '127.0.0.1', 'fortSftpCode': 1, 'fortFtpCode': 1}, 'success': 'success'})
 
     def t_process_set_double_approval_sid(self, form, q, raw):
         if not self.need(): return
@@ -473,6 +535,13 @@ class Portal(http.server.BaseHTTPRequestHandler):
             # As recorded for a Windows machine.
             protocols = 'protoco:1000000000004:FTP' if FAIL == 'no-rdp' else 'protoco:1000000000004:FTP|protoco:1000000000008:RDP'
             return self.json({'success': 'success', 'client': [{'fortProtocolClient': '1000000000007:rdp', 'fortOperationsProtocol': protocols}], 'ssoUrgent': None, 'ssoAuditEmergency': '0'})
+        if VNC and FAIL == 'no-clients': return self.json({'success': 'success', 'client': [], 'ssoUrgent': None, 'ssoAuditEmergency': '0'})
+        if VNC:
+            # As recorded for a Linux machine with VNC.
+            clients = '1000000000002:Xshell|1000000000032:Xftp' if FAIL == 'vnc-client' else '1000000000002:Xshell|1000000000023:vnc|1000000000032:Xftp'
+            return self.json({'success': 'success', 'client': [{'fortProtocolClient': clients,
+                              'fortOperationsProtocol': 'protoco:1000000000002:SSH2|protoco:1000000000003:TELNET|protoco:1000000000004:FTP|protoco:1000000000005:SFTP|protoco:1000000000007:VNC'}],
+                              'ssoUrgent': None, 'ssoAuditEmergency': '0'})
         return self.json({'success': 'success', 'client': [{'fortProtocolClient': '1000000000002:Xshell|1000000000032:Xftp|1000000000005:putty',
                                                              'fortOperationsProtocol': 'protoco:1000000000002:SSH2|protoco:1000000000005:SFTP'}], 'ssoUrgent': None, 'ssoAuditEmergency': '0'})
     def sso(self, raw, files):

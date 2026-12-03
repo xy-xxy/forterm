@@ -32,6 +32,20 @@ public sealed record BastionAccount
     public IReadOnlyDictionary<string, string> Choices { get; init; } = new Dictionary<string, string>();
 }
 
+/// <summary>The kind of bastion an account logs into, chosen when it is added or edited (user 2026-12-02: "添加堡垒机账号的时候
+/// 让用户选择堡垒机类型"). Both are the same vendor's fort portal in two versions; which one is spoken has always followed from
+/// the tenant (<see cref="BastionAccount.TenantName"/>: with one, the version whose login page asks for it; without, the
+/// other), so nothing new is stored and older accounts and backups stay as they are.</summary>
+public sealed record BastionKind(bool NeedsTenant, string Label, string Hint)
+{
+    public static readonly BastionKind WithTenant = new(true, "需要租户（登录页有“租户名称”一栏）", "填写登录页上的租户名称。能打开 SSH 和 SFTP。");
+    public static readonly BastionKind WithoutTenant = new(false, "不需要租户（登录页没有租户一栏）", "不用填租户。能打开 SSH、SFTP，Windows 机器的远程桌面和其他机器的 VNC。");
+    public static readonly BastionKind[] All = [WithTenant, WithoutTenant];
+    public static BastionKind Of(BastionAccount account) => account.TenantName.Trim().Length > 0 ? WithTenant : WithoutTenant;
+    /// <summary>What a list shows.</summary>
+    public override string ToString() => Label;
+}
+
 /// <summary>A target host's login kept for a bastion account: the name the user gave it and the user name; the password is
 /// in the credential store only.</summary>
 public sealed record BastionLogin

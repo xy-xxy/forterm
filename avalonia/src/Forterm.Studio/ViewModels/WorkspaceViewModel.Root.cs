@@ -8,10 +8,11 @@ namespace Forterm.Studio.ViewModels;
 
 /// <summary>"root 模式" of the file column (alpha.22, see <see cref="RootRelay"/>): the file channel's account may not
 /// read or write where root's files are, and root may not log in. The user switches the terminal in front to root
-/// (<c>su -</c>); from then on browsing, opening, saving, downloading, uploading and new files or folders of this column
-/// are done by root there, one command line each, and the contents go through a staging directory of the login account.
-/// What root mode does not do yet (delete, rename, permissions, folders up or down, compress) says so instead of running
-/// as the login account. Nothing is typed before the user turns it on, and the terminal is the one named then.</summary>
+/// (<c>su -</c>); from then on everything this column does to files (browsing, opening and saving, downloading and
+/// uploading files and folders, new files and folders, and since alpha.25 delete, rename, permissions and compress) is
+/// done by root there, one command line each, and the contents go through a staging directory of the login account.
+/// Root acts only in directories the login account cannot change (see <see cref="RootRelay"/>). Nothing is typed before
+/// the user turns it on, and the terminal is the one named then.</summary>
 public sealed partial class WorkspaceViewModel
 {
     RootRelay? relay;
@@ -26,6 +27,11 @@ public sealed partial class WorkspaceViewModel
     /// <summary>Tests: where the staging directory goes instead of the home directory, and the user commands must run as.</summary>
     internal string? RelayParent { get; set; }
     internal long RelayUser { get; set; }
+    /// <summary>Tests: whom root's directories must not be changeable by, instead of the login account (their directories
+    /// are their own).</summary>
+    internal long? RelayAccount { get; set; }
+    /// <summary>Tests: where root's tools are taken from (their stand-ins first).</summary>
+    internal string? RelayTools { get; set; }
     /// <summary>The tree being listed again as root mode begins or ends.</summary>
     internal Task RootLoading { get; private set; } = Task.CompletedTask;
 
@@ -51,7 +57,7 @@ public sealed partial class WorkspaceViewModel
 
     void RaiseRoot()
     {
-        Raise(nameof(IsRootMode)); Raise(nameof(IsRootOn)); Raise(nameof(IsRootWaiting)); Raise(nameof(CanRootReady)); Raise(nameof(CanRootMode));
+        Raise(nameof(IsRootMode)); Raise(nameof(IsRootOn)); Raise(nameof(IsRootWaiting)); Raise(nameof(CanRootReady)); Raise(nameof(CanRootMode)); Raise(nameof(CanCompress));
     }
 
     async Task EnterRootAsync()
@@ -67,13 +73,14 @@ public sealed partial class WorkspaceViewModel
                 $"文件栏登录的账号没有权限的地方，可以借一个切换成 root 的终端来操作。\n\n"
                 + $"1. 将使用终端“{tab.Title}”（现在在前面的那个）。想用单独的终端，请先用终端栏的“+”新开一个并切到它，再开启。\n"
                 + "2. 开启后，请在这个终端里输入 su - 和 root 密码，然后点文件栏上的“已切换”。\n"
-                + "3. 之后浏览、打开、保存、下载、上传、新建时，Studio 会在这个终端里输入命令（一次一条，只在它停在提示符时），由 root 执行；堡垒机可能会审计这些命令。\n"
+                + "3. 之后文件栏的操作（浏览、打开和保存、上传和下载、新建、删除、改名、改权限、压缩），Studio 会在这个终端里输入命令（一次一条，只在它停在提示符时），由 root 执行；堡垒机可能会审计这些命令。\n"
                 + $"4. 文件内容经过登录账号家目录下的 {RootRelay.Folder}（只有本账号能读写），用完就删。\n\n"
-                + "删除、改名、改权限、上传或下载文件夹、压缩，root 模式下暂时不做。", "开启", danger: false)) return;
+                + "root 只在登录账号改动不了的目录里操作；登录账号自己能写的目录（例如它的家目录、/tmp），请退出 root 模式直接处理。同名的文件不覆盖。", "开启", danger: false)) return;
         if (disposed != 0 || relay != null || !ReferenceEquals(desk, Desk) || !desk.Terminals.Contains(tab) || !tab.HasConnection || tab.Control.SessionId != shell) { FileNotice = "终端已变化，root 模式没有开启"; return; }
         var terminal = RelayTerminalFor?.Invoke(desk, tab) ?? new TabRelayTerminal(desk, tab, shell);
-        var started = await RootRelay.StartAsync(new SftpRelayFiles(lease), terminal, lifetime.Token, RelayParent, RelayUser);
+        var started = await RootRelay.StartAsync(new SftpRelayFiles(lease), terminal, lifetime.Token, RelayParent, RelayUser, RelayAccount);
         if (disposed != 0 || relay != null || !ReferenceEquals(actions?.Source, lease)) { _ = started.DisposeAsync().AsTask(); return; }
+        if (RelayTools != null) started.Tools = RelayTools;
         relay = started;
         rootFiles = new RootFileActions(started, lease, queue!, interaction, Title, path => Dispatcher.UIThread.Post(() => _ = ReloadDirectoryAsync(path)));
         rootFiles.Queued += (id, kind) => Transfers?.Register(id, kind);
@@ -167,16 +174,8 @@ public sealed partial class WorkspaceViewModel
         if (lister != null && disposed == 0) await (RootLoading = LoadTreeAsync(CurrentDirectory, lifetime.Token));
     }
 
-    /// <summary>In root mode: what it does not do yet is said, and not run as the login account.</summary>
-    bool NotInRoot(string what)
-    {
-        if (!rootOn && relay == null) return false;
-        FileNotice = $"root 模式下暂不支持{what}；请先退出 root 模式";
-        return true;
-    }
-
-    /// <summary>Root mode is on: what it does (uploads of files, downloads of files, opening, new files and folders) goes
-    /// there. Waiting for su: nothing is done, the user is told why.</summary>
+    /// <summary>Root mode is on: what the column does goes there. Waiting for su: nothing is done, the user is told why
+    /// (never done as the login account instead).</summary>
     bool RootWaits()
     {
         if (relay == null || rootOn) return false;
@@ -184,20 +183,37 @@ public sealed partial class WorkspaceViewModel
         return true;
     }
 
+    /// <summary>A step of root mode: a terminal that left root is noticed (back to waiting for su).</summary>
+    async Task RootDoAsync(Func<RootFileActions, Task> run)
+    {
+        try { await run(rootFiles!); }
+        catch (Exception e) when (e is not OperationCanceledException) { RootFailed(e); throw; }
+    }
+
     async Task RootUploadAsync(string target, IReadOnlyList<string> paths, int unreachable)
     {
         var files = paths.Where(p => !Directory.Exists(p)).ToList();
-        int folders = paths.Count - files.Count;
-        int queued = 0;
-        string? refused = null;
-        try { if (files.Count > 0) queued = await rootFiles!.UploadFilesAsync(target, files, lifetime.Token); }
-        catch (Exception e) when (e is not OperationCanceledException) { RootFailed(e); refused = Short(e.Message); }
+        var folders = paths.Where(Directory.Exists).ToList();
+        int queued = 0, foldersQueued = 0;
         var parts = new List<string>();
-        if (refused != null) parts.Add(refused);
-        if (folders > 0) parts.Add($"{folders} 个文件夹没有上传（root 模式下只能上传文件）");
+        try { if (files.Count > 0) queued = await rootFiles!.UploadFilesAsync(target, files, lifetime.Token); }
+        catch (Exception e) when (e is not OperationCanceledException) { RootFailed(e); parts.Add(Short(e.Message)); }
+        // Each folder is asked on its own, as from the menu.
+        foreach (string folder in folders)
+        {
+            if (!rootOn || rootFiles == null) { parts.Add($"“{Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))}”没有上传（root 模式已停止）"); continue; }
+            try { if (await rootFiles.UploadFolderAsync(target, folder, lifetime.Token)) foldersQueued++; }
+            catch (Exception e) when (e is not OperationCanceledException) { RootFailed(e); parts.Add($"“{Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))}”：{Short(e.Message)}"); }
+        }
         if (unreachable > 0) parts.Add($"{unreachable} 项不是本机文件");
-        FileNotice = (queued > 0 ? $"已加入传输队列（root）：{queued} 个文件 → {target}" : "未上传任何文件") + (parts.Count > 0 ? "。" + string.Join("；", parts) : "");
+        string what = string.Join("、", new[] { queued > 0 ? $"{queued} 个文件" : "", foldersQueued > 0 ? $"{foldersQueued} 个文件夹" : "" }.Where(x => x.Length > 0));
+        FileNotice = (what.Length > 0 ? $"已加入传输队列（root）：{what} → {target}" : "未上传任何文件") + (parts.Count > 0 ? "。" + string.Join("；", parts) : "");
     }
+
+    async Task RootDownloadFolderAsync(FileNodeViewModel node, string localParent) => await RootDoAsync(async root =>
+    {
+        if (await root.DownloadFolderAsync(node, localParent, lifetime.Token)) { downloadedTo = localParent; FileNotice = "下载文件夹已加入传输队列（root）"; }
+    });
 
     async Task RootDownloadAsync(FileNodeViewModel node, string localPath)
     {

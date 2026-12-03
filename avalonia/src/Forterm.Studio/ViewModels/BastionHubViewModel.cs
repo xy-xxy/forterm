@@ -19,7 +19,7 @@ public sealed class BastionAccountItem : ObservableObject
     public BastionAccount Account
     {
         get => account;
-        internal set { account = value; Raise(); Raise(nameof(Name)); Raise(nameof(Detail)); Raise(nameof(CanLogIn)); Raise(nameof(Portal)); Raise(nameof(Tenant)); }
+        internal set { account = value; Raise(); Raise(nameof(Name)); Raise(nameof(Detail)); Raise(nameof(CanLogIn)); Raise(nameof(Portal)); Raise(nameof(Tenant)); Raise(nameof(Kind)); Raise(nameof(NeedsTenant)); }
     }
     public string Id => account.Id;
     public string Name => account.Name;
@@ -28,6 +28,9 @@ public sealed class BastionAccountItem : ObservableObject
     public string Portal => Uri.TryCreate(account.PortalUrl, UriKind.Absolute, out var uri) ? uri.Authority : account.PortalUrl;
     /// <summary>The tenant, or that there is none: then the portal whose login page has none is spoken.</summary>
     public string Tenant => account.TenantName.Trim().Length > 0 ? account.TenantName : "无（登录页没有租户一栏）";
+    /// <summary>The kind of bastion (<see cref="BastionKind"/>), as chosen in the account.</summary>
+    public string Kind => BastionKind.Of(account).Label;
+    public bool NeedsTenant => BastionKind.Of(account).NeedsTenant;
     /// <summary>Logging in needs an https address and a user name; the tenant only where the login page has one.</summary>
     public bool CanLogIn => account.Username.Length > 0 && account.PortalUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
     public BastionAssetsViewModel? Session { get => session; internal set { if (Set(ref session, value)) Raise(nameof(IsLoggedIn)); } }

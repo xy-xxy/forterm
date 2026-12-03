@@ -27,7 +27,7 @@ public sealed partial class WorkspaceViewModel
     public ICommand PermissionsCommand { get; private set; } = null!;
     public ICommand CompressCommand { get; private set; } = null!;
     public ICommand DownloadToDesktopCommand { get; private set; } = null!;
-    public bool CanCompress => session != null;
+    public bool CanCompress => session != null || rootOn;
 
     void InitFileCommands()
     {
@@ -53,7 +53,12 @@ public sealed partial class WorkspaceViewModel
         EnterDirectoryCommand = new AsyncCommand(EnterDirectoryAsync, Report);
         OpenEditorCommand = Command(async () => { if (selectedNode is { IsFile: true } node) await OpenEditorAsync(node); else FileNotice = "请选择一个文件"; });
         PermissionsCommand = Command(ChangePermissionsAsync);
-        CompressCommand = Command(async () => { if (NotInRoot("压缩")) return; if (selectedNode is { } node && await actions!.CompressAsync(node, lifetime.Token)) FileNotice = "压缩已排队（服务器端 tar）"; });
+        CompressCommand = Command(async () =>
+        {
+            if (selectedNode is not { } node || RootWaits()) return;
+            if (rootOn) { await RootDoAsync(async root => { if (await root.CompressAsync(node, lifetime.Token)) FileNotice = "压缩已排队（root，在终端里执行）"; }); return; }
+            if (await actions!.CompressAsync(node, lifetime.Token)) FileNotice = "压缩已排队（服务器端 tar）";
+        });
         DownloadToDesktopCommand = Command(async () =>
         {
             if (selectedNode is not { } node) return;
@@ -61,8 +66,8 @@ public sealed partial class WorkspaceViewModel
             if (RootWaits()) return;
             if (rootOn)
             {
-                if (node.IsDirectory) { NotInRoot("下载文件夹"); return; }
-                await RootDownloadAsync(node, actions!.DownloadHereTarget(node.Name));
+                if (node.IsDirectory) await RootDownloadFolderAsync(node, actions!.DownloadHereFolder());
+                else await RootDownloadAsync(node, actions!.DownloadHereTarget(node.Name));
                 return;
             }
             if (await actions!.DownloadToDesktopAsync(node, lifetime.Token) is { } target) { downloadedTo = Path.GetDirectoryName(target) ?? ""; FileNotice = "已加入下载队列 → " + target; }
@@ -172,10 +177,11 @@ public sealed partial class WorkspaceViewModel
 
     async Task UploadFolderAsync()
     {
-        if (NotInRoot("上传文件夹")) return;
+        if (RootWaits()) return;
         string target = CurrentDirectory;
         var folder = await interaction.PickFolderAsync("选择要上传到 " + target + " 的文件夹");
         if (folder == null) return;
+        if (rootOn) { await RootDoAsync(async root => { if (await root.UploadFolderAsync(target, folder, lifetime.Token)) FileNotice = $"已加入传输队列（root）：文件夹 {Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))} → {target}"; }); return; }
         if (await actions!.UploadFolderAsync(target, folder, lifetime.Token, Unpacker)) FileNotice = $"已加入传输队列：文件夹 {Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))} → {target}";
     }
 
@@ -230,8 +236,13 @@ public sealed partial class WorkspaceViewModel
         if (RootWaits()) return;
         if (rootOn)
         {
-            if (node.IsDirectory && !node.IsLink) { NotInRoot("下载文件夹"); return; }
             if (node.IsLink) { FileNotice = "链接不跟随；请在链接目标所在目录下载"; return; }
+            if (node.IsDirectory)
+            {
+                var into = await interaction.PickFolderAsync("选择保存“" + node.Name + "”的本地位置");
+                if (into != null) await RootDownloadFolderAsync(node, into);
+                return;
+            }
             var chosen = await interaction.PickSaveFileAsync("下载 " + node.Name, node.Name);
             if (chosen != null) await RootDownloadAsync(node, chosen);
             return;
@@ -249,18 +260,18 @@ public sealed partial class WorkspaceViewModel
 
     async Task RenameAsync()
     {
-        if (NotInRoot("重命名")) return;
-        if (selectedNode is not { } node) return;
+        if (selectedNode is not { } node || RootWaits()) return;
         string? name = await interaction.PromptTextAsync("重命名", "新名称", node.Name);
         if (string.IsNullOrWhiteSpace(name) || name.Trim() == node.Name) return;
+        if (rootOn) { await RootDoAsync(root => { root.Rename(node, name); FileNotice = "重命名已排队（root）；同名的已存在时不改"; return Task.CompletedTask; }); return; }
         actions!.Rename(node, name);
         FileNotice = "重命名已排队；提交前会核对原版本";
     }
 
     async Task DeleteAsync()
     {
-        if (NotInRoot("删除")) return;
-        if (selectedNode is not { } node) return;
+        if (selectedNode is not { } node || RootWaits()) return;
+        if (rootOn) { await RootDoAsync(async root => { if (await root.DeleteAsync(node, lifetime.Token)) FileNotice = "删除已排队（root）；执行前会核对它没有变化"; }); return; }
         if (await actions!.DeleteAsync(node, lifetime.Token)) FileNotice = "删除已排队；每一项删除前都会核对类型和大小，变化则停止";
     }
 
@@ -334,9 +345,9 @@ public sealed partial class WorkspaceViewModel
 
     async Task ChangePermissionsAsync()
     {
-        if (NotInRoot("修改权限")) return;
-        if (selectedNode is not { } node) return;
+        if (selectedNode is not { } node || RootWaits()) return;
         if (node.IsLink) { FileNotice = "不修改链接的权限"; return; }
+        if (rootOn) { await RootDoAsync(async root => { if (await root.ChangePermissionsAsync(node, lifetime.Token)) FileNotice = "权限修改已排队（root）；执行前会核对它没有变化"; }); return; }
         var current = await actions!.InspectPermissionsAsync(node.Path, lifetime.Token);
         var request = await interaction.EditPermissionsAsync(current, actions.SudoAvailable);
         if (request == null) return;

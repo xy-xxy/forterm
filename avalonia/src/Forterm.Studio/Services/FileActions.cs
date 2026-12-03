@@ -58,7 +58,7 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
         return name;
     }
 
-    static string Size(long bytes) => bytes switch
+    internal static string Size(long bytes) => bytes switch
     {
         >= 1L << 30 => $"{bytes / (double)(1L << 30):0.0} GB",
         >= 1L << 20 => $"{bytes / (double)(1L << 20):0.0} MB",
@@ -228,7 +228,7 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
     }
 
     /// <summary>Packing folders left behind by a run that ended without removing its own (a day old or more).</summary>
-    static void ForgetOldPacks()
+    internal static void ForgetOldPacks()
     {
         try
         {
@@ -680,7 +680,7 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
         return await DownloadFileAsync(node, target, ct) ? target : null;
     }
 
-    string DownloadHereFolder()
+    internal string DownloadHereFolder()
     {
         string chosen = Appearance.Current.DownloadFolder, folder = chosen.Length > 0 ? chosen : DesktopDirectory;
         if (folder.Length == 0 || !Directory.Exists(folder)) throw new IOException(chosen.Length > 0 ? $"找不到默认下载目录 {chosen}，请在系统配置中修改" : "找不到本机桌面目录");

@@ -33,6 +33,7 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
     double progress;
     bool clearPassword, clearSeed;
     Choice editAlgorithm = Algorithms[0], editDigits = DigitChoices[0];
+    BastionKind? editKind;
     string? editingId;
 
     readonly Action<BastionAccount>? logIn;
@@ -81,7 +82,7 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
             if (!Set(ref selected, value)) return;
             Forget();
             Reveal = false;
-            Raise(nameof(HasSelection)); Raise(nameof(ShowDetails));
+            Raise(nameof(HasSelection)); Raise(nameof(ShowDetails)); Raise(nameof(SelectedKind));
             _ = LoadSeedAsync(value);
         }
     }
@@ -101,6 +102,13 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
     public string EditName { get => editName; set => Set(ref editName, value); }
     public string EditUrl { get => editUrl; set => Set(ref editUrl, value); }
     public string EditTenant { get => editTenant; set => Set(ref editTenant, value); }
+    /// <summary>The bastion's kind; a new account has none until the user chooses (null from the list is none).</summary>
+    public BastionKind? EditKind { get => editKind; set { if (Set(ref editKind, value)) { Raise(nameof(EditNeedsTenant)); Raise(nameof(EditKindHint)); } } }
+    public BastionKind[] KindChoices => BastionKind.All;
+    /// <summary>The tenant is asked only for the kind that has one.</summary>
+    public bool EditNeedsTenant => editKind?.NeedsTenant == true;
+    public string EditKindHint => editKind?.Hint ?? "看堡垒机网页的登录页：有“租户名称”一栏的选“需要租户”，没有的选“不需要租户”。";
+    public string SelectedKind => selected == null ? "" : BastionKind.Of(selected).Label;
     public string EditUser { get => editUser; set => Set(ref editUser, value); }
     public string EditPassword { get => editPassword; set => Set(ref editPassword, value); }
     public string EditSeed { get => editSeed; set => Set(ref editSeed, value); }
@@ -196,6 +204,7 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
         EditName = account?.Name ?? "";
         EditUrl = account?.PortalUrl ?? "";
         EditTenant = account?.TenantName ?? "";
+        EditKind = account == null ? null : BastionKind.Of(account);
         EditUser = account?.Username ?? "";
         EditNote = account?.Note ?? "";
         EditAlgorithm = Algorithms.FirstOrDefault(c => c.Value == account?.Algorithm) ?? Algorithms[0];
@@ -218,6 +227,8 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
     async Task SaveAsync()
     {
         Error = "";
+        if (EditKind is not { } kind) { Error = "请选择堡垒机类型"; return; }
+        if (kind.NeedsTenant && EditTenant.Trim().Length == 0) { Error = "请填写租户名称（堡垒机登录页上的“租户名称”）"; return; }
         var existing = editingId == null ? null : store.Find(editingId);
         if (!int.TryParse(EditPeriod, NumberStyles.None, CultureInfo.InvariantCulture, out int period)) { Error = "周期必须是 5–300 的整数秒"; return; }
         var parameters = new TotpParameters(EditAlgorithm.Value, int.Parse(EditDigits.Value, CultureInfo.InvariantCulture), period);
@@ -234,7 +245,8 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
             {
                 Name = EditName.Trim(),
                 PortalUrl = EditUrl.Trim(),
-                TenantName = EditTenant.Trim(),
+                // The kind without a tenant: whatever was typed before switching is not kept.
+                TenantName = kind.NeedsTenant ? EditTenant.Trim() : "",
                 // Another portal: the certificate the user trusted was that one's.
                 CertificatePin = existing != null && !SamePortal(existing.PortalUrl, EditUrl.Trim()) ? "" : existing?.CertificatePin ?? "",
                 Username = EditUser.Trim(),

@@ -16,8 +16,8 @@ public sealed record BastionChoice(string Key, string Label, FortAccount Account
     public bool IsSaved => Login != null;
 }
 
-/// <summary>One machine of the "堡垒机" tab: the account to open it with (remembered per machine), and SSH / SFTP, or for a
-/// Windows machine its remote desktop.</summary>
+/// <summary>One machine of the "堡垒机" tab: the account to open it with (remembered per machine), and SSH / SFTP (and VNC
+/// on a portal whose graphical sessions are done), or for a Windows machine its remote desktop.</summary>
 public sealed class BastionAssetRow : ObservableObject
 {
     BastionChoice? choice;
@@ -31,7 +31,9 @@ public sealed class BastionAssetRow : ObservableObject
         SshCommand = new AsyncCommand(() => owner.OpenAsync(this, false), owner.Fail);
         SftpCommand = new AsyncCommand(() => owner.OpenAsync(this, true), owner.Fail);
         DesktopCommand = new AsyncCommand(() => owner.OpenDesktopAsync(this), owner.Fail);
+        VncCommand = new AsyncCommand(() => owner.OpenDesktopAsync(this, vnc: true), owner.Fail);
         IsDesktop = owner.HasDesktops && asset.TypeId == FortPortal.WindowsType;
+        OffersVnc = owner.HasDesktops && !IsDesktop;
     }
 
     public FortAsset Asset { get; }
@@ -60,6 +62,11 @@ public sealed class BastionAssetRow : ObservableObject
     public bool IsDesktop { get; }
     public bool IsTerminal => !IsDesktop;
     public ICommand DesktopCommand { get; }
+    /// <summary>The "VNC" button (user 2026-12-02): on the portal whose graphical sessions are done, beside SSH and SFTP.
+    /// The list does not say which machines have VNC (the page asks a row's clients when it opens); the click asks, and a
+    /// machine without it is said.</summary>
+    public bool OffersVnc { get; }
+    public ICommand VncCommand { get; }
     /// <summary>What a double click opens: the terminal, or a Windows machine's remote desktop.</summary>
     public ICommand OpenCommand => IsDesktop ? DesktopCommand : SshCommand;
 
@@ -352,10 +359,11 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
         finally { IsBusy = false; }
     }
 
-    /// <summary>Asks the portal for a one-time sid of a Windows machine's remote desktop and hands it to the bastion vendor's
-    /// own client, as the portal's page does (an isomp:// address; the client starts its remote desktop program). Studio
-    /// shows no desktop itself. Whether that client is on this computer is asked first, before anything is sent.</summary>
-    internal async Task OpenDesktopAsync(BastionAssetRow row)
+    /// <summary>Asks the portal for a one-time sid of a Windows machine's remote desktop, or of a machine's VNC
+    /// (<paramref name="vnc"/>), and hands it to the bastion vendor's own client, as the portal's page does (an isomp://
+    /// address; the client starts its remote desktop program, for VNC too). Studio shows no desktop itself. Whether that
+    /// client is on this computer is asked first, before anything is sent.</summary>
+    internal async Task OpenDesktopAsync(BastionAssetRow row, bool vnc = false)
     {
         if (IsBusy) return;
         if (portal == null || !IsLoggedIn) { Status = "请先登录"; return; }
@@ -364,23 +372,29 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
         if (choice == null) { Status = $"{asset.Name} 没有可用的账号"; return; }
         if (ui.DesktopClientMissing() is { } missing) { Status = missing; return; }
         IsBusy = true;
-        Status = $"正在打开 {asset.Name} 的远程桌面…";
+        // Spaced as a Latin word is.
+        string what = vnc ? " VNC " : "远程桌面";
+        Status = $"正在打开 {asset.Name} 的{what.TrimEnd()}…";
         int locks = AppLock.Locks;
         try
         {
-            var desktop = await portal.OpenDesktopAsync(asset, choice.Account, ui.ScreenSize(), (a, f, ct) => AskTargetAsync(asset, choice, a, f, ct), lifetime.Token);
+            Func<FortAccount, bool, CancellationToken, Task<FortCredentials?>> ask = (a, f, ct) => AskTargetAsync(asset, choice, a, f, ct, vnc);
+            var desktop = vnc
+                ? await portal.OpenVncAsync(asset, choice.Account, ui.ScreenSize(), ask, lifetime.Token)
+                : await portal.OpenDesktopAsync(asset, choice.Account, ui.ScreenSize(), ask, lifetime.Token);
             StillOpen();
             // Locked meanwhile: nothing is started behind the lock screen (the sid is used once; open it again).
-            if (AppLock.IsLocked || AppLock.Locks != locks) { Status = $"锁屏了，{asset.Name} 的远程桌面没有打开（请重新打开）"; return; }
+            if (AppLock.IsLocked || AppLock.Locks != locks) { Status = $"锁屏了，{asset.Name} 的{what}没有打开（请重新打开）"; return; }
             string? failed = await ui.StartDesktopClientAsync(desktop.ClientAddress);
-            if (!disposed) Status = failed == null ? $"已交给堡垒机客户端打开 {asset.Name} 的远程桌面" : "没能启动堡垒机客户端：" + failed;
+            if (!disposed) Status = failed == null ? $"已交给堡垒机客户端打开 {asset.Name} 的{what.TrimEnd()}" : "没能启动堡垒机客户端：" + failed;
         }
         finally { IsBusy = false; }
     }
 
     /// <summary>The target's own account and password, where the portal wants them: a kept login of "目标主机凭据" for the
-    /// <c>$user</c> account, otherwise asked; never kept.</summary>
-    async Task<FortCredentials?> AskTargetAsync(FortAsset asset, BastionChoice choice, FortAccount account, bool fixedName, CancellationToken ct)
+    /// <c>$user</c> account, otherwise asked; never kept. For VNC (<paramref name="vnc"/>) the account may be left empty, as
+    /// the page's question allows (it wants the password only).</summary>
+    async Task<FortCredentials?> AskTargetAsync(FortAsset asset, BastionChoice choice, FortAccount account, bool fixedName, CancellationToken ct, bool vnc = false)
     {
         string target = $"{asset.Name}（{asset.Ip}）";
         // A kept login: its password from the credential store, nothing asked.
@@ -398,16 +412,17 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
         }
         var asked = fixedName
             ? await ui.AskCredentialsAsync(new CredentialChallenge(1, false, false, $"{target}的账号 {account.Name} 需要填写密码", [new CredentialQuestion("密码", false)]), ct)
-            : await ui.AskCredentialsAsync(new CredentialChallenge(1, false, false, $"{target}的账号和密码", [new CredentialQuestion("账号", true), new CredentialQuestion("密码", false)]), ct);
+            : await ui.AskCredentialsAsync(new CredentialChallenge(1, false, false, vnc ? $"{target}的 VNC 账号和密码（账号可以不填）" : $"{target}的账号和密码", [new CredentialQuestion("账号", true), new CredentialQuestion("密码", false)]), ct);
         StillOpen();
         try
         {
             return (fixedName, asked) switch
             {
                 (true, [{ Length: > 0 } p]) => new FortCredentials(account.Name, p),
-                (false, [{ Length: > 0 } u, { Length: > 0 } p]) => new FortCredentials(u.Trim(), p),
+                (false, [{ Length: > 0 } u, { Length: > 0 } p]) when !vnc => new FortCredentials(u.Trim(), p),
+                (false, [{ } u, { Length: > 0 } p]) when vnc => new FortCredentials(u.Trim(), p),
                 (_, null) => null,
-                _ => throw new FortPortalException(fixedName ? "密码不能为空" : "账号和密码都不能为空"),
+                _ => throw new FortPortalException(fixedName || vnc ? "密码不能为空" : "账号和密码都不能为空"),
             };
         }
         finally { if (asked != null) Array.Clear(asked); }

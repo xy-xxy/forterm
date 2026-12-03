@@ -93,6 +93,7 @@ public sealed class ParityTests
         Assert.True(accounts.IsEmpty);
         accounts.AddCommand.Execute(null);
         accounts.EditName = "测试堡垒机";
+        accounts.EditKind = BastionKind.WithoutTenant;
         accounts.EditUrl = "ftp://portal.example";
         accounts.EditUser = "ops";
         accounts.EditPassword = "portal-secret";

@@ -37,6 +37,45 @@ public interface IRelayFiles
 
 public sealed record RelayNode(bool Directory, bool Link, long User, uint Mode, DateTime Modified);
 
+public enum RootKind { Regular, Directory, Link, Other }
+
+/// <summary>An item as the user saw it in the file column: its kind and, for a regular file, its size.</summary>
+public sealed record RootItem(RootKind Kind, long? Size);
+
+/// <summary>What is in a folder as root counted it (the folder itself not counted), with the fingerprint that later
+/// commands compare, and (when asked) every path in it, relative to the folder's directory ("./name/…").</summary>
+public sealed record RootTree(int Directories, int Files, int Links, int Others, long Bytes, string Fingerprint, IReadOnlyList<string> Paths, bool Cut)
+{
+    public int Count => Directories + Files + Links + Others;
+
+    /// <summary>"fingerprint\n", "dirs files links others bytes\n", then (with <paramref name="names"/>) NUL-terminated
+    /// paths, at most 4 MiB of them (<see cref="Cut"/> when there were more).</summary>
+    internal static RootTree Parse(byte[] output, bool names)
+    {
+        int first = Array.IndexOf(output, (byte)'\n');
+        int second = first < 0 ? -1 : Array.IndexOf(output, (byte)'\n', first + 1);
+        if (second < 0) throw new RelayException("文件夹的统计看不懂，没有继续");
+        string fingerprint = Encoding.ASCII.GetString(output, 0, first).Trim();
+        var counts = Encoding.ASCII.GetString(output, first + 1, second - first - 1).Trim().Split(' ');
+        if (fingerprint.Length != 64 || !fingerprint.All(char.IsAsciiHexDigit) || counts.Length != 5) throw new RelayException("文件夹的统计看不懂，没有继续");
+        var n = new long[5];
+        for (int i = 0; i < 5; i++)
+            if (!long.TryParse(counts[i], NumberStyles.None, CultureInfo.InvariantCulture, out n[i])) throw new RelayException("文件夹的统计看不懂，没有继续");
+        if (n[0] < 1) throw new RelayException("文件夹的统计看不懂，没有继续");
+        var paths = new List<string>();
+        int start = second + 1, rest = output.Length - start;
+        while (names && start < output.Length)
+        {
+            int end = Array.IndexOf(output, (byte)0, start);
+            if (end < 0) break; // cut by the limit
+            paths.Add(Encoding.UTF8.GetString(output, start, end - start));
+            start = end + 1;
+        }
+        static int Small(long value) => (int)Math.Min(value, int.MaxValue);
+        return new RootTree(Small(n[0] - 1), Small(n[1]), Small(n[2]), Small(n[3]), n[4], fingerprint.ToLowerInvariant(), paths, names && rest >= 4194304);
+    }
+}
+
 public class RelayException(string message) : IOException(message);
 
 /// <summary>The terminal ran the command as another user than root: it left <c>su</c>, or never entered it. Nothing of
@@ -60,8 +99,17 @@ public sealed class RelayNotRootException(long user) : RelayException($"中转�
 /// uses only when the SHA-256 is the one Studio expects. The user is checked before the operation (nothing runs as
 /// anyone else), every tool goes through <c>command</c> (root's aliases and functions do not apply), stdin is /dev/null,
 /// and everything written is created exclusively (<c>set -C</c>; an intended overwrite says <c>&gt;|</c>).</para>
+/// <para>Every operation on a file enters its directory physically (<c>cd -P</c>, and only when that is the path itself:
+/// no link on the way) and works there by relative names, and only in a directory the login account cannot change
+/// (alpha.25, <see cref="Guard"/>): not the account's, not writable by others or by a group of the account, no ACL.
+/// Where the account can change the directory it could swap what root is about to read, write or follow (a link to
+/// /etc/shadow put in place of a file between root's check and its use), and it needs no root there anyway. A folder
+/// (delete, permissions, compress, download) is handled only when none of its directories is such a directory
+/// (<see cref="TreeGuard"/>), and, where the user confirmed what is in it, only while it is unchanged
+/// (<see cref="Fingerprint"/>).</para>
 /// <para>Listing uses GNU find's -printf where there is one, otherwise a loop of POSIX sh, test and ls (no times);
-/// everything else is POSIX (cat, cp -p, mv, ln, mkdir, chmod, chown -h, sha256sum, cut) and head -c.</para></summary>
+/// everything else is POSIX (cat, cp -p, mv, ln, mkdir, chmod, rm, tar, awk, chown -h, sha256sum, cut), head -c and
+/// find -print0 with xargs -0.</para></summary>
 public sealed class RootRelay : IAsyncDisposable
 {
     public const string Folder = ".forterm-relay";
@@ -88,6 +136,9 @@ public sealed class RootRelay : IAsyncDisposable
 
     /// <summary>The user a command must run as: root (tests run as themselves).</summary>
     public long ExpectedUser { get; init; }
+    /// <summary>Who must not be able to change a directory root works in: the login account (tests: someone else, since
+    /// their directories are their own).</summary>
+    public long Account { get; init; }
     /// <summary>How often the end of a command is looked for.</summary>
     internal TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(150);
     /// <summary>Tests: how long any command is waited for, instead of its own limit.</summary>
@@ -100,7 +151,7 @@ public sealed class RootRelay : IAsyncDisposable
     public string? Boot => boot;
 
     /// <summary>Makes the staging directory (and removes those older than a day that were left behind). Nothing is typed.</summary>
-    public static async Task<RootRelay> StartAsync(IRelayFiles files, IRelayTerminal terminal, CancellationToken ct, string? parent = null, long expectedUser = 0)
+    public static async Task<RootRelay> StartAsync(IRelayFiles files, IRelayTerminal terminal, CancellationToken ct, string? parent = null, long expectedUser = 0, long? account = null)
     {
         string home = parent ?? await files.HomeAsync(ct);
         if (!home.StartsWith('/') || home.Any(char.IsControl)) throw new RelayException("文件通道没有给出可用的家目录，root 模式需要在那里放暂存文件");
@@ -119,10 +170,13 @@ public sealed class RootRelay : IAsyncDisposable
         await files.WriteNewAsync(Join(staging, "token"), Encoding.ASCII.GetBytes(Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16))), ct);
         // The machine of the file channel, where Linux tells it: a shared home (NFS) would otherwise pass for the same one.
         string? boot = null;
-        try { boot = Encoding.ASCII.GetString(await files.ReadAsync(BootId, 64, ct)).Trim(); }
+        byte[]? read = null;
+        try { read = await files.ReadAsync(BootId, 64, ct); boot = Encoding.ASCII.GetString(read).Trim(); }
         catch (Exception e) when (e is IOException or SshException or UnauthorizedAccessException) { }
         if (boot != null && !Regex.IsMatch(boot, "^[0-9a-f-]{36}$")) boot = null;
-        return new RootRelay(files, terminal, staging, made.User, boot) { ExpectedUser = expectedUser };
+        // Compared by the commands as it was read (cmp): the machine of the file channel is the terminal's.
+        if (boot != null) await files.WriteNewAsync(Join(staging, "boot"), read!, ct);
+        return new RootRelay(files, terminal, staging, made.User, boot) { ExpectedUser = expectedUser, Account = account ?? made.User };
     }
 
     /// <summary>Staging directories a day old: an earlier root mode that did not end (the program closed, the connection
@@ -145,7 +199,11 @@ public sealed class RootRelay : IAsyncDisposable
     /// <summary>A staging directory with what is in it: files, links (not followed) and root's directories of one command.</summary>
     static async Task RemoveAllAsync(IRelayFiles files, string dir, CancellationToken ct, int depth = 0)
     {
-        foreach (string name in await files.NamesAsync(dir, ct))
+        IReadOnlyList<string> names;
+        // Root's directory of a line that stopped before handing it over: removed when it is empty (the account may).
+        try { names = await files.NamesAsync(dir, ct); }
+        catch (Exception e) when (depth > 0 && e is UnauthorizedAccessException or SftpPermissionDeniedException) { names = []; }
+        foreach (string name in names)
         {
             string path = Join(dir, name);
             try
@@ -176,20 +234,104 @@ public sealed class RootRelay : IAsyncDisposable
 
     static string Number(long value) => value.ToString(CultureInfo.InvariantCulture);
 
+    /// <summary>The directory of a path and its name, as root works with them; "/" itself is never one.</summary>
+    static (string Directory, string Name) Split(string path)
+    {
+        string full = Absolute(path);
+        if (full == "/") throw new RelayException("不对根目录本身这样操作");
+        int slash = full.LastIndexOf('/');
+        // A name the server gave: control characters are stopped where it is quoted (Quote), never typed.
+        return (slash == 0 ? "/" : full[..slash], full[(slash + 1)..]);
+    }
+
+    /// <summary>A name in the directory root is in, so that the shell never takes it for an option.</summary>
+    static string Here(string name) => Quote("./" + name);
+
+    /// <summary>Root goes into the directory by its physical path and on only when that is the path itself, as the kernel
+    /// gives it (getcwd; bash's cd -P computes PWD from the words before it goes there): no link anywhere on the way. From then on it uses relative names, and what is on the way no longer matters.</summary>
+    static string Enter(string directory) =>
+        $"d={Quote(directory)}; command cd -P -- \"$d\" && test \"$(command env pwd -P)\" = \"$d\" || exit 90;";
+
+    /// <summary>awk over <c>ls -dn</c> lines (mode, links, uid, gid): fails when one of them is a directory the login
+    /// account <c>u</c> can change: its own, writable by others, writable by its group where the account is in that group
+    /// (<c>g</c>: " gid gid "; "  " when they could not be found, and then any group counts), or with an ACL ("+"). No
+    /// line at all (ls did not answer) fails too.</summary>
+    const string Writable = "{m=$1; if ($3==u || substr(m,11,1)==\"+\" || substr(m,9,1)==\"w\" || substr(m,6,1)==\"w\" && (g==\"  \" || index(g,\" \"$4\" \"))) n++} END{if (n || !NR) exit 1}";
+
+    /// <summary>After <see cref="Enter"/>: the directory root is in is one the login account cannot change (93 otherwise);
+    /// sets what <see cref="TreeGuard"/> uses.</summary>
+    string Guard => $" G=$(command id -G -- {Number(Account)} 2>/dev/null); w='{Writable}'; command ls -dn . | command awk -v u={Number(Account)} -v g=\" $G \" \"$w\" || exit 93;"
+        + $" test ! -r /proc/self/mounts || command awk -v p=\"$d/\" '{InFuse}' /proc/self/mounts || exit 93;";
+
+    /// <summary>awk over /proc/self/mounts (Linux): fails when the directory <c>p</c> ("…/") is in a FUSE file system,
+    /// which a user may have mounted and which can answer anything it likes, also a link where it said a file.</summary>
+    const string InFuse = "$3 ~ /^fuse/ {m=$2; gsub(/\\\\040/, \" \", m); if (m != \"/\" && index(p, m \"/\") == 1) n++} END{if (n) exit 1}";
+
+    /// <summary>awk over /proc/self/mounts: fails when a file system is mounted at the folder <c>p</c> ("…/") or in it.</summary>
+    const string Mounted = "{m=$2; gsub(/\\\\040/, \" \", m); if (index(m \"/\", p) == 1) n++} END{if (n) exit 1}";
+
+    /// <summary>After <see cref="Guard"/>: no directory of the folder <paramref name="name"/> is one the login account can
+    /// change (95 otherwise), and no other file system is mounted at it or in it (96 otherwise: rm -rf, chmod and tar would
+    /// go into it; /proc/self/mounts where there is one, else what find sees with and without -xdev). Links are not followed.</summary>
+    string TreeGuard(string name)
+    {
+        string here = Here(name);
+        return $" p=\"${{d%/}}\"/{Quote(name)}; test ! -r /proc/self/mounts || command awk -v p=\"$p/\" '{Mounted}' /proc/self/mounts || exit 96;"
+            + $" test \"$(command find {here} -xdev -print0 | command wc -c)\" = \"$(command find {here} -print0 | command wc -c)\" || exit 96;"
+            + $" command find {here} -type d -print0 | command xargs -0 -r ls -dn -- | command awk -v u={Number(Account)} -v g=\" $G \" \"$w\" || exit 95;";
+    }
+
+    /// <summary>What a folder is now, line by line (inode, mode, links, owner, group, size, time, name of everything in it,
+    /// links not followed): its SHA-256 is what the user confirmed.</summary>
+    static string Fingerprint(string here) => $"command find {here} -print0 | command xargs -0 -r ls -dlni -- | command sha256sum | command cut -c1-64";
+
+    /// <summary>No regular file of the folder has another name (76 otherwise): a hard link may be another file, made where
+    /// the account could once write; chmod would change it, tar would read it.</summary>
+    static string NoHardLinks(string here) => $" test -z \"$(command find {here} -type f -links +1 | command head -n 1)\" || exit 76;";
+
+    /// <summary>No more than <paramref name="most"/> entries (81 otherwise), found without walking the whole folder.</summary>
+    static string Bounded(string here, int most = FileActions.MaxItems) => $" test \"$(command find {here} | command head -n {most + 1} | command wc -l)\" -le {most} || exit 81;";
+
+    /// <summary>The folder is still what the user confirmed (94 otherwise).</summary>
+    static string Unchanged(string here, string fingerprint) =>
+        IsHash(fingerprint) ? $" test \"$({Fingerprint(here)})\" = {fingerprint.ToLowerInvariant()} || exit 94;" : throw new ArgumentException("指纹应当是 64 位十六进制");
+
+    /// <summary>The item is still of the kind the user saw (and, for a regular file, of its size): 92 otherwise.</summary>
+    static string Still(string here, RootItem item) => (item.Kind switch
+    {
+        RootKind.Link => $" test -L {here}",
+        RootKind.Directory => $" test -d {here} && test ! -L {here}",
+        RootKind.Regular => $" test -f {here} && test ! -L {here}",
+        _ => $" test -e {here} && test ! -L {here} && test ! -f {here} && test ! -d {here}",
+    }) + " || exit 92;" + (item is { Kind: RootKind.Regular, Size: { } size } ? $" unset BLOCK_SIZE LS_BLOCK_SIZE; set -- $(command ls -ldn -- {here}); test \"$5\" = {Number(size)} || exit 92;" : "");
+
+    /// <summary>Where root's tools are taken from: the system's own directories only (after <c>su</c> without "-", PATH
+    /// may still name directories of the login account). Tests add their stand-ins.</summary>
+    internal string Tools { get; set; } = "/usr/sbin:/usr/bin:/sbin:/bin";
+
     /// <summary>The line typed for <paramref name="op"/>, in a subshell (the terminal's directory, variables and options
-    /// stay). Root enters the staging directory physically (<c>cd -P</c>) and goes on only when it belongs to the login
-    /// account and holds the token (and the boot id is this machine's); then it makes its own directory <paramref name="r"/>
-    /// there, enters it, and checks by inode that it is still inside. The operation runs there, with stdin /dev/null,
-    /// umask 077, only as the expected user; it may read what Studio staged as <c>../name</c> (the directory checked, not
-    /// whatever its path names now). <c>out</c>, <c>err</c> and, last, <c>done</c> ("exit-status uid") are handed to the
-    /// account with the directory, links not followed. A check that fails writes nothing: Studio waits in vain and says so.</summary>
+    /// stay). Root's tools are the system's (<see cref="Tools"/>: after su without "-" PATH may still name the login
+    /// account's directories), ls's block size and TAR_OPTIONS go where sizes are compared and tar runs, and
+    /// errexit, nounset and noglob are off (a pipefail left on can only refuse). Root enters the staging directory
+    /// physically (<c>cd -P</c>) and goes on only when it belongs to the login account and holds the token (and the boot id
+    /// is this machine's); then it makes its own directory <paramref name="r"/> there, enters it, and goes on only when
+    /// what it entered is, by the path the kernel gives for it (getcwd: <c>env pwd -P</c>, not the shell's PWD), that
+    /// directory in the staging directory, and its own and empty (the account can rename entries of the staging directory,
+    /// also root's, and put its own directory or a link in their place). <c>done</c> is made while the directory is still
+    /// root's, and only then is the directory handed over (handed over first, the account could make <c>done</c> a link
+    /// to a directory such as /etc/cron.hourly, and mv would put <c>st</c> there). The line itself always ends well (a root
+    /// shell with errexit stays open). The operation runs there, with stdin /dev/null, umask 077, only as the expected user;
+    /// it takes what Studio staged as <c>../name</c> by a rename (<see cref="Take"/>). <c>out</c>, <c>err</c> and, last,
+    /// <c>done</c> ("exit-status uid") are handed to the account, links not followed, then the directory. A check that
+    /// fails writes nothing: Studio waits in vain and says so.</summary>
     internal string Line(string r, string op)
     {
         string user = Number(owner);
-        string machine = boot != null ? $" && test \"$(command cat {BootId})\" = {boot}" : "";
-        return $" ( set -C; command cd -P -- {Quote(staging)} || exit; set -- $(command ls -ldn .); test -f token && test ! -L token && test \"$3\" = {user}{machine} || exit;"
-            + $" set -- $(command ls -di .); command mkdir -m 700 {r} && command cd -P {r} || exit; set -- $1 $(command ls -di ..); test \"$1\" = \"$2\" || exit;"
-            + $" ( umask 077; test \"$(command id -u)\" = {Number(ExpectedUser)} || exit 97; {op} ) </dev/null >out 2>err; echo \"$? $(command id -u)\" >st; command chown -h {user} out err st .; command mv -f st done )";
+        string tools = Regex.IsMatch(Tools, "^[A-Za-z0-9/:._-]+$") ? Tools : Quote(Tools);
+        string machine = boot != null ? " && command cmp -s boot " + BootId : "";
+        return $" ( set -C; set +euf; PATH={tools}; command cd -P -- {Quote(staging)} || exit; s=$(command env pwd -P); set -- $(command ls -ldn .); test -f token && test \"$3\" = {user}{machine} || exit;"
+            + $" r={r}; command mkdir -m 700 ./$r && command cd -P ./$r && test \"$(command env pwd -P)\" = \"$s/$r\" && test -O . && test -z \"$(command ls -A)\" || exit;"
+            + $" ( umask 077; test \"$(command id -u)\" = {Number(ExpectedUser)} || exit 97; {op} ) </dev/null >out 2>err; echo \"$? $(command id -u)\" >st; command chown -h {user} out err st; command mv -f st done; command chown -h {user} . ) || :";
     }
 
     public sealed record Outcome(int Exit, byte[] Output, string Error, string Directory);
@@ -205,7 +347,7 @@ public sealed class RootRelay : IAsyncDisposable
         try
         {
             if (Volatile.Read(ref disposed) != 0) throw new RelayException("root 模式已经退出");
-            string r = "r" + Number(++sequence) + "-" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(6));
+            string r = "r" + Number(++sequence) + "-" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4));
             string dir = Join(staging, r), done = Join(dir, "done");
             if (await terminal.TypeAsync(Line(r, op), ct) is { } why) throw new RelayException(why);
             limit = Limit ?? limit;
@@ -216,7 +358,11 @@ public sealed class RootRelay : IAsyncDisposable
                 while (true)
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (await files.StatAsync(done, ct) != null) { mark = await files.ReadAsync(done, 64, ct); break; }
+                    RelayNode? ended;
+                    // The directory is root's (0700) until the very end: the account may not look into it before.
+                    try { ended = await files.StatAsync(done, ct); }
+                    catch (Exception e) when (e is UnauthorizedAccessException or SftpPermissionDeniedException) { ended = null; }
+                    if (ended != null) { mark = await files.ReadAsync(done, 64, ct); break; }
                     if (DateTime.UtcNow > end) break;
                     await Task.Delay(Poll, ct);
                 }
@@ -268,13 +414,23 @@ public sealed class RootRelay : IAsyncDisposable
 
     static RelayException Failed(Outcome o, string what) => new(o.Exit switch
     {
-        90 => what + "：目录不存在，或者是链接",
+        90 => what + "：目录不存在，或者路径里有链接",
         91 => what + "：不是普通文件（或是链接）",
+        92 => what + "：它在你确认之后变了（类型或大小不同），没有继续",
+        93 => what + "：登录账号（或其他人）能改动它所在的目录，root 模式不在这样的目录里操作。那里的文件请退出 root 模式，直接用登录账号处理",
+        94 => what + "：文件夹在你确认之后有变化，没有继续；请刷新后重新操作",
+        95 => what + "：文件夹里有登录账号（或其他人）能改动的子目录，root 模式不处理这个文件夹",
         89 => what + "：文件超过 1 MiB，不能在线编辑",
         88 => what + "：同名的已经存在，没有覆盖",
         87 => what + "：root 没能复制暂存的内容" + (o.Error.Length > 0 ? "：" + o.Error : ""),
         86 => what + "：文件在打开之后被改过，没有保存（草稿保留）",
-        85 => what + "：暂存的内容不完整，没有保存",
+        85 => what + "：暂存的内容和 Studio 放进去的不一样（不完整，或被换过），没有使用",
+        84 => what + "：没能替换原文件，原文件没有变" + (o.Error.Length > 0 ? "：" + o.Error : ""),
+        82 => what + "：没能建立" + (o.Error.Length > 0 ? "：" + o.Error : ""),
+        81 => what + $"：文件夹超过 {FileActions.MaxItems} 项，已停止，没有做任何修改",
+        80 => what + "：解开没有完成，那个文件夹里可能已经有一部分文件" + (o.Error.Length > 0 ? "：" + o.Error : ""),
+        96 => what + "：文件夹里（或它本身）挂载着别的文件系统，root 模式不处理这个文件夹",
+        76 => what + "：它（或文件夹里的文件）还有别的名字（硬链接），可能就是别处的文件；root 模式不读、不改它",
         83 => what + "：没能在目标目录里建立文件（那里的文件系统可能不支持硬链接）" + (o.Error.Length > 0 ? "：" + o.Error : ""),
         _ => what + $"失败（退出码 {o.Exit}）" + (o.Error.Length > 0 ? "：" + o.Error : ""),
     });
@@ -282,18 +438,23 @@ public sealed class RootRelay : IAsyncDisposable
     /// <summary>Runs nothing: says which user the terminal is now (root is 0).</summary>
     public async Task<long> ProbeAsync(CancellationToken ct)
     {
-        try { await RunAsync(":", TimeSpan.FromSeconds(15), ct); return ExpectedUser; }
+        Outcome o;
+        try { o = await RunAsync("test \"$LOGNAME\" = \"$(command id -un)\" || exit 78; command env | command grep -q '^BASH_FUNC_' && exit 77; :", TimeSpan.FromSeconds(15), ct); }
         catch (RelayNotRootException e) { return e.User; }
+        // su without "-" keeps the login account's environment: what it exported (PATH, functions that bash takes for its own
+        // test or command, PROMPT_COMMAND) works in root's shell before Studio types anything.
+        if (o.Exit is 78 or 77) throw new RelayException($"终端“{terminal.Title}”像是用 su（没有 -）切换的：root 的 shell 还带着登录账号的环境{(o.Exit == 77 ? "（有导出的 shell 函数）" : "（LOGNAME 不是 root）")}，登录账号能借它以 root 身份做事。请在那里输入 exit，再用 su -（带 -）切换，然后点“已切换”");
+        return ExpectedUser;
     }
 
     /// <summary>The entries of a directory as root sees them, links not followed. GNU find where it can print, otherwise
     /// (find fails: it has no -printf) POSIX sh with test and ls (no times); what both listed is listed once.</summary>
     public async Task<IReadOnlyList<RemoteEntry>> ListAsync(string directory, CancellationToken ct)
     {
-        string op = $"d={Quote(Absolute(directory))}; test -d \"$d\" && test ! -L \"$d\" || exit 90;"
-            + " command find \"$d\" -mindepth 1 -maxdepth 1 -printf '%y\\t%s\\t%T@\\t%f\\0' 2>/dev/null ||"
-            + " { command cd -- \"$d\" || exit 90; for f in * .[!.]* ..?*; do if test -L \"$f\"; then t=l; elif test -d \"$f\"; then t=d; elif test -f \"$f\"; then t=f; elif test -e \"$f\"; then t=o; else continue; fi;"
-            + " set -- $(command ls -ldn -- \"$f\"); s=$5; case $s in ''|*[!0-9]*) s=0;; esac; printf '%s\\t%s\\t\\t%s\\0' \"$t\" \"$s\" \"$f\"; done; }";
+        // Names and kinds only: listed wherever root can go, also where the account can change things.
+        string op = Enter(Absolute(directory))
+            + " command find . -mindepth 1 -maxdepth 1 -printf '%y\\t%s\\t%T@\\t%f\\0' ||"
+            + " { for f in * .[!.]* ..?*; do set -- $(command ls -ldn -- \"$f\"); test $# -gt 4 || continue; printf '%s\\t%s\\t\\t%s\\0' \"$1\" \"$5\" \"$f\"; done; }";
         var o = await RunAsync(op, TimeSpan.FromSeconds(60), ct, output: true);
         if (o.Exit != 0) throw Failed(o, "列出目录");
         return Parse(Absolute(directory), o.Output);
@@ -314,7 +475,10 @@ public sealed class RootRelay : IAsyncDisposable
             string record = Encoding.UTF8.GetString(output, start, end - start);
             start = end + 1;
             var fields = record.Split('\t', 4);
-            if (fields.Length != 4 || fields[0].Length != 1 || !long.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out long size))
+            // GNU find: one letter and the size; the POSIX loop: ls's mode ("drwxr-xr-x") and its size column ("8," for a device).
+            bool mode = fields.Length == 4 && fields[0].Length >= 10 && fields[2].Length == 0;
+            long size = 0;
+            if (fields.Length != 4 || fields[0].Length != 1 && !mode || !long.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out size) && !mode)
                 throw new RelayException("目录列表看不懂，没有显示");
             string name = fields[3];
             if (name is "." or ".." || !seen.Add(name)) continue;
@@ -322,7 +486,7 @@ public sealed class RootRelay : IAsyncDisposable
             if (entries.Count >= MostEntries) throw new IOException("单目录超过20000项，请使用更具体的路径");
             DateTimeOffset? modified = fields[2].Length > 0 && double.TryParse(fields[2], NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds) && seconds > 0 && seconds < 253402300799
                 ? DateTimeOffset.FromUnixTimeMilliseconds((long)(seconds * 1000)) : null;
-            char type = fields[0][0];
+            char type = mode ? fields[0][0] switch { 'd' => 'd', '-' => 'f', 'l' => 'l', _ => 'o' } : fields[0][0];
             entries.Add(new RemoteEntry(Join(directory, name), name, type == 'd', type == 'l', type == 'f', size) { Modified = modified });
         }
         return entries.OrderByDescending(f => f.Directory && !f.Link).ThenBy(f => f.Name, StringComparer.OrdinalIgnoreCase).ToArray();
@@ -336,8 +500,12 @@ public sealed class RootRelay : IAsyncDisposable
     /// caller reads it there and releases it.</summary>
     public async Task<string> FetchAsync(string path, long size, CancellationToken ct, long? most = null)
     {
-        string copy = most is { } m ? $"command head -c {Number(m + 1)} -- \"$f\" > data && test $(command wc -c < data) -le {Number(m)} || exit 89;" : "command cat -- \"$f\" > data || exit 87;";
-        string op = $"f={Quote(Absolute(path))}; test -f \"$f\" && test ! -L \"$f\" || exit 91; {copy} command chown -h {Number(owner)} data";
+        var (directory, name) = Split(path);
+        string f = Here(name);
+        // data is made in root's own directory of this command, then root goes to the file.
+        string copy = most is { } m ? $"command head -c {Number(m + 1)} -- {f} >&6" : $"command cat -- {f} >&6 || exit 87";
+        string op = $"exec 6> data || exit 87; ( {Enter(directory)}{Guard} test -f {f} && test ! -L {f} || exit 91; set -- $(command ls -ldn -- {f}); test \"$2\" = 1 || exit 76; {copy} ) || exit $?;"
+            + (most is { } most2 ? $" test $(command wc -c < data) -le {Number(most2)} || exit 89;" : "") + $" command chown -h {Number(owner)} data";
         var o = await RunAsync(op, Copying(size), ct, keep: true);
         if (o.Exit != 0) throw Failed(o, "读取 " + path);
         return o.Directory + "/data";
@@ -351,9 +519,9 @@ public sealed class RootRelay : IAsyncDisposable
     public async Task InstallNewAsync(string staged, string directory, string name, long size, string hash, CancellationToken ct)
     {
         if (!IsHash(hash)) throw new ArgumentException("SHA-256 应当是 64 位十六进制");
-        string dir = Absolute(directory);
-        string op = $"d={Quote(dir)}; t={Quote(Join(dir, FileActions.ValidName(name)))}; c={Quote(Join(dir, Temporary()))}; test -d \"$d\" && test ! -L \"$d\" || exit 90; test ! -e \"$t\" && test ! -L \"$t\" || exit 88;"
-            + $" command head -c {Number(size + 1)} -- ../{Staged(staged)} > \"$c\" || exit 87; test \"$(command sha256sum < \"$c\" | command cut -c1-64)\" = {hash.ToLowerInvariant()} || {{ command rm -f -- \"$c\"; exit 85; }};"
+        // The staged content is opened before root leaves its own directory of this command.
+        string op = $"{Take(staged)} exec 5< ./in || exit 87; {Enter(Absolute(directory))}{Guard} t={Here(FileActions.ValidName(name))}; c={Here(Temporary())}; test ! -e \"$t\" && test ! -L \"$t\" || exit 88;"
+            + $" command head -c {Number(size + 1)} <&5 > \"$c\" || {{ command rm -f -- \"$c\"; exit 87; }}; test \"$(command sha256sum < \"$c\" | command cut -c1-64)\" = {hash.ToLowerInvariant()} || {{ command rm -f -- \"$c\"; exit 85; }};"
             + " command chmod 644 \"$c\" && command ln -- \"$c\" \"$t\"; s=$?; command rm -f -- \"$c\"; test $s = 0 && exit 0; test -e \"$t\" && exit 88; exit 83";
         var o = await RunAsync(op, Copying(size), ct, writes: true);
         if (o.Exit != 0) throw Failed(o, "放到 " + directory);
@@ -366,10 +534,10 @@ public sealed class RootRelay : IAsyncDisposable
     public async Task ReplaceAsync(string staged, string path, string oldHash, string newHash, long size, CancellationToken ct)
     {
         if (!IsHash(oldHash) || !IsHash(newHash)) throw new ArgumentException("SHA-256 应当是 64 位十六进制");
-        string file = Absolute(path), dir = file[..Math.Max(1, file.LastIndexOf('/'))];
-        string op = $"f={Quote(file)}; c={Quote(Join(dir, Temporary()))}; t={Quote(Join(dir, Temporary()))}; test -f \"$f\" && test ! -L \"$f\" || exit 91;"
+        var (directory, name) = Split(path);
+        string op = $"{Take(staged)} exec 5< ./in || exit 87; {Enter(directory)}{Guard} f={Here(name)}; c={Here(Temporary())}; t={Here(Temporary())}; test -f \"$f\" && test ! -L \"$f\" || exit 91;"
             + $" test \"$(command sha256sum < \"$f\" | command cut -c1-64)\" = {oldHash.ToLowerInvariant()} || exit 86;"
-            + $" command head -c {Number(size + 1)} -- ../{Staged(staged)} > \"$c\" || exit 87; test \"$(command sha256sum < \"$c\" | command cut -c1-64)\" = {newHash.ToLowerInvariant()} || {{ command rm -f -- \"$c\"; exit 85; }};"
+            + $" command head -c {Number(size + 1)} <&5 > \"$c\" || {{ command rm -f -- \"$c\"; exit 87; }}; test \"$(command sha256sum < \"$c\" | command cut -c1-64)\" = {newHash.ToLowerInvariant()} || {{ command rm -f -- \"$c\"; exit 85; }};"
             + " : > \"$t\" && command cp -p -- \"$f\" \"$t\" && command cat -- \"$c\" >| \"$t\" && command mv -f -- \"$t\" \"$f\"; s=$?; command rm -f -- \"$c\" \"$t\"; test $s = 0 || exit 84";
         var o = await RunAsync(op, TimeSpan.FromSeconds(60), ct, writes: true);
         if (o.Exit != 0) throw Failed(o, "保存 " + path);
@@ -378,21 +546,193 @@ public sealed class RootRelay : IAsyncDisposable
     /// <summary>Root makes a directory (root's, 0755).</summary>
     public async Task MakeDirectoryAsync(string directory, string name, CancellationToken ct)
     {
-        string dir = Absolute(directory);
-        var o = await RunAsync($"d={Quote(dir)}; t={Quote(Join(dir, FileActions.ValidName(name)))}; test -d \"$d\" && test ! -L \"$d\" || exit 90; test ! -e \"$t\" && test ! -L \"$t\" || exit 88; ( umask 022; command mkdir -- \"$t\" )", TimeSpan.FromSeconds(30), ct, writes: true);
+        var o = await RunAsync($"{Enter(Absolute(directory))}{Guard} t={Here(FileActions.ValidName(name))}; test ! -e \"$t\" && test ! -L \"$t\" || exit 88; ( umask 022; command mkdir -- \"$t\" )", TimeSpan.FromSeconds(30), ct, writes: true);
         if (o.Exit != 0) throw Failed(o, "新建文件夹");
     }
 
     /// <summary>Root makes an empty file (root's, 0644), exclusively.</summary>
     public async Task CreateEmptyAsync(string directory, string name, CancellationToken ct)
     {
-        string dir = Absolute(directory);
-        var o = await RunAsync($"d={Quote(dir)}; t={Quote(Join(dir, FileActions.ValidName(name)))}; test -d \"$d\" && test ! -L \"$d\" || exit 90; test ! -e \"$t\" && test ! -L \"$t\" || exit 88; ( umask 022; : > \"$t\" )", TimeSpan.FromSeconds(30), ct, writes: true);
+        var o = await RunAsync($"{Enter(Absolute(directory))}{Guard} t={Here(FileActions.ValidName(name))}; test ! -e \"$t\" && test ! -L \"$t\" || exit 88; ( umask 022; : > \"$t\" )", TimeSpan.FromSeconds(30), ct, writes: true);
         if (o.Exit != 0) throw Failed(o, "新建文件");
+    }
+
+    // ---------- alpha.25: delete, rename, permissions, compress, folders ----------
+
+    /// <summary>What is in a folder, for the user to confirm (and then compared, <see cref="Fingerprint"/>): counted in the
+    /// folder itself, which must be one the account cannot change throughout. <paramref name="names"/>: also every path
+    /// in it (NUL-separated, relative to its directory, at most 4 MiB), so that each can be checked as a local name before
+    /// anything is written.</summary>
+    public async Task<RootTree> PlanAsync(string path, CancellationToken ct, bool names = false, int most = FileActions.MaxItems)
+    {
+        var (directory, name) = Split(path);
+        string here = Here(name);
+        // Bounded first: a big folder is not walked through (three times) before it is refused.
+        string op = Enter(directory) + Guard + $" test -d {here} && test ! -L {here} || exit 92; unset BLOCK_SIZE LS_BLOCK_SIZE;"
+            + Bounded(here, most) + TreeGuard(name) + $" {Fingerprint(here)};"
+            + $" command find {here} -print0 | command xargs -0 -r ls -dln -- | command awk '{{t=substr($1,1,1); if (t==\"d\") d++; else if (t==\"-\") {{f++; s+=$5}} else if (t==\"l\") l++; else o++}} END{{printf \"%.0f %.0f %.0f %.0f %.0f\\n\", d, f, l, o, s}}'"
+            + (names ? $"; command find {here} -print0 | command head -c 4194304" : "");
+        var o = await RunAsync(op, TimeSpan.FromMinutes(5), ct, output: true);
+        if (o.Exit != 0) throw Failed(o, "查看 " + path);
+        return RootTree.Parse(o.Output, names);
+    }
+
+    /// <summary>Root removes a file, a link (not what it points to) or a special file, when it is still what the user saw.</summary>
+    public async Task RemoveAsync(string path, RootItem item, CancellationToken ct)
+    {
+        if (item.Kind == RootKind.Directory) throw new ArgumentException("文件夹用 RemoveTreeAsync");
+        var (directory, name) = Split(path);
+        string here = Here(name);
+        var o = await RunAsync(Enter(directory) + Guard + Still(here, item) + $" command rm -f -- {here}", TimeSpan.FromSeconds(60), ct, writes: true);
+        if (o.Exit != 0) throw Failed(o, "删除 " + path);
+    }
+
+    /// <summary>Root removes a folder with everything in it (links themselves, never what they point to), only while it
+    /// is what the user confirmed and none of its directories is one the account can change. Stopped part way, what is
+    /// removed stays removed.</summary>
+    public async Task RemoveTreeAsync(string path, string fingerprint, CancellationToken ct)
+    {
+        var (directory, name) = Split(path);
+        string here = Here(name);
+        var o = await RunAsync(Enter(directory) + Guard + $" test -d {here} && test ! -L {here} || exit 92;" + Bounded(here) + TreeGuard(name) + Unchanged(here, fingerprint) + $" command rm -rf -- {here}", TimeSpan.FromMinutes(10), ct, writes: true);
+        if (o.Exit != 0) throw Failed(o, "删除 " + path);
+    }
+
+    /// <summary>Root gives an item a new name in its directory: never over another (also not a dangling link), and only
+    /// when it is still of the kind the user saw.</summary>
+    public async Task RenameAsync(string path, RootItem item, string newName, CancellationToken ct)
+    {
+        var (directory, name) = Split(path);
+        string here = Here(name), target = Here(FileActions.ValidName(newName));
+        var o = await RunAsync(Enter(directory) + Guard + Still(here, item with { Size = null }) + $" test ! -e {target} && test ! -L {target} || exit 88; command mv -- {here} {target}", TimeSpan.FromSeconds(60), ct, writes: true);
+        if (o.Exit != 0) throw Failed(o, "重命名 " + path);
+    }
+
+    /// <summary>An item's mode as root sees it (with setuid, setgid and sticky), its kind and size; links not followed.</summary>
+    public async Task<PermissionSnapshot> InspectAsync(string path, CancellationToken ct)
+    {
+        var (directory, name) = Split(path);
+        string here = Here(name);
+        var o = await RunAsync(Enter(directory) + $" set -- $(command ls -ldn -- {here}); test $# -ge 5 || exit 92; printf '%s %s\\n' \"$1\" \"$5\"", TimeSpan.FromSeconds(30), ct, output: true);
+        if (o.Exit != 0) throw Failed(o, "查看 " + path);
+        var fields = Encoding.ASCII.GetString(o.Output).Trim().Split(' ');
+        if (fields.Length != 2 || ModeOf(fields[0]) is not { } mode) throw new RelayException("权限的结果看不懂，没有继续");
+        long.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out long size);
+        return new PermissionSnapshot(Absolute(path), fields[0][0] == 'd', mode, size, DateTime.MinValue, fields[0]);
+    }
+
+    /// <summary>The mode bits of an <c>ls -l</c> mode ("drwxr-sr-x", "-rwSr--r--+"): permissions and setuid, setgid, sticky.</summary>
+    internal static uint? ModeOf(string text)
+    {
+        if (text.Length < 10) return null;
+        uint mode = 0;
+        for (int i = 0; i < 9; i++)
+        {
+            char c = text[1 + i];
+            uint bit = 1u << (8 - i);
+            if (i % 3 != 2)
+            {
+                if (c == "rw"[i % 3]) mode |= bit;
+                else if (c != '-') return null;
+                continue;
+            }
+            // The x of each class carries its special bit: s/S for user and group, t/T for others (upper case: no x).
+            (char on, char off, uint special) = i switch { 2 => ('s', 'S', 0x800u), 5 => ('s', 'S', 0x400u), _ => ('t', 'T', 0x200u) };
+            if (c == 'x') mode |= bit;
+            else if (c == on) mode |= bit | special;
+            else if (c == off) mode |= special;
+            else if (c != '-') return null;
+        }
+        return mode;
+    }
+
+    /// <summary>chmod's words for "these permission bits, and the special bits as they are": every permission off, then the
+    /// wanted ones on (with who given, the umask plays no part).</summary>
+    internal static string Symbolic(uint mode)
+    {
+        var parts = new List<string> { "a-rwx" };
+        for (int i = 0; i < 3; i++)
+        {
+            uint bits = (mode >> (6 - 3 * i)) & 7;
+            string letters = ((bits & 4) != 0 ? "r" : "") + ((bits & 2) != 0 ? "w" : "") + ((bits & 1) != 0 ? "x" : "");
+            if (letters.Length > 0) parts.Add("ugo"[i] + "+" + letters);
+        }
+        return string.Join(",", parts);
+    }
+
+    /// <summary>Root sets an item's permission bits (special bits and owner stay); never of a link.</summary>
+    public async Task ChangeModeAsync(string path, RootItem item, uint mode, CancellationToken ct)
+    {
+        if (item.Kind == RootKind.Link) throw new RelayException("不修改链接的权限");
+        var (directory, name) = Split(path);
+        string here = Here(name);
+        var o = await RunAsync(Enter(directory) + Guard + Still(here, item with { Size = null }) + (item.Kind == RootKind.Directory ? "" : $" set -- $(command ls -ldn -- {here}); test \"$2\" = 1 || exit 76;") + $" command chmod {Symbolic(mode & 0x1FF)} {here}", TimeSpan.FromSeconds(60), ct, writes: true);
+        if (o.Exit != 0) throw Failed(o, "修改权限 " + path);
+    }
+
+    /// <summary>Root sets the permission bits of a folder's directories (and, with <paramref name="fileMode"/>, of its
+    /// regular files), links not followed, special bits kept, only while it is what the user confirmed and none of its
+    /// directories is one the account can change.</summary>
+    public async Task ChangeTreeModeAsync(string path, string fingerprint, uint mode, uint? fileMode, CancellationToken ct)
+    {
+        var (directory, name) = Split(path);
+        string here = Here(name);
+        string op = Enter(directory) + Guard + $" test -d {here} && test ! -L {here} || exit 92;" + Bounded(here) + TreeGuard(name) + NoHardLinks(here) + Unchanged(here, fingerprint)
+            + $" command find {here} -type d -exec chmod {Symbolic(mode & 0x1FF)} {{}} +" + (fileMode is { } f ? $" && command find {here} -type f -exec chmod {Symbolic(f & 0x1FF)} {{}} +" : "");
+        var o = await RunAsync(op, TimeSpan.FromMinutes(10), ct, writes: true);
+        if (o.Exit != 0) throw Failed(o, "修改权限 " + path);
+    }
+
+    /// <summary>Root packs an item into a new <c>name.tar.gz</c> beside it (root's, 0600: it may hold what only root may
+    /// read), links as links; a folder only when none of its directories is one the account can change. A failed tar
+    /// removes only the archive it began. Returns the archive's name.</summary>
+    public async Task<string> CompressAsync(string path, RootItem item, CancellationToken ct)
+    {
+        var (directory, name) = Split(path);
+        string here = Here(name), archive = FileActions.ValidName(name + ".tar.gz"), a = Here(archive);
+        string op = Enter(directory) + Guard + Still(here, item with { Size = null }) + (item.Kind == RootKind.Directory ? TreeGuard(name) : "") + NoHardLinks(here)
+            + $" test ! -e {a} && test ! -L {a} || exit 88; exec 3> {a} || exit 82; unset TAR_OPTIONS GZIP; command tar -czf - -- {here} >&3 || {{ s=$?; command rm -f -- {a}; exit $s; }}";
+        var o = await RunAsync(op, TimeSpan.FromMinutes(10), ct, writes: true);
+        if (o.Exit != 0) throw Failed(o, "压缩 " + path);
+        return archive;
+    }
+
+    /// <summary>Root packs a folder (links as links, while it is what the user confirmed and none of its directories is one
+    /// the account can change) into a tar.gz in its own directory of this command, for the login account. Returns where it
+    /// is in the staging directory; the caller reads it there and releases it.</summary>
+    public async Task<string> PackAsync(string path, string fingerprint, long size, CancellationToken ct)
+    {
+        var (directory, name) = Split(path);
+        string here = Here(name);
+        string op = $"exec 6> data || exit 87; ( {Enter(directory)}{Guard} test -d {here} && test ! -L {here} || exit 92;{Bounded(here)}{TreeGuard(name)}{NoHardLinks(here)}{Unchanged(here, fingerprint)} unset TAR_OPTIONS GZIP; command tar -czf - -- {here} >&6 ) || exit $?; command chown -h {Number(owner)} data";
+        var o = await RunAsync(op, Copying(size * 2), ct, keep: true);
+        if (o.Exit != 0) throw Failed(o, "打包 " + path);
+        return o.Directory + "/data";
+    }
+
+    /// <summary>Root makes a folder <paramref name="name"/> (root's, 0755) in a directory and unpacks into it a staged
+    /// tar.gz of Studio's own (<see cref="FileActions.PackAsync"/>: entries under <c>name/</c>), which it first copies
+    /// bounded into a new file of its own beside the target (removed at once; tar reads it by its descriptor) and uses only
+    /// when its SHA-256 is <paramref name="hash"/>. The name
+    /// must be free: nothing is merged into or written through what is there.</summary>
+    public async Task UnpackNewAsync(string staged, string directory, string name, long size, string hash, CancellationToken ct)
+    {
+        if (!IsHash(hash)) throw new ArgumentException("SHA-256 应当是 64 位十六进制");
+        string target = Here(FileActions.ValidName(name));
+        string op = $"{Take(staged)} exec 5< ./in || exit 87; {Enter(Absolute(directory))}{Guard} test ! -e {target} && test ! -L {target} || exit 88; c={Here(Temporary())};"
+            + $" command head -c {Number(size + 1)} <&5 > \"$c\" || {{ command rm -f -- \"$c\"; exit 87; }}; test \"$(command sha256sum < \"$c\" | command cut -c1-64)\" = {hash.ToLowerInvariant()} || {{ command rm -f -- \"$c\"; exit 85; }};"
+            + $" exec 6< \"$c\"; command rm -f -- \"$c\"; ( umask 022; command mkdir -- {target} ) || exit 82; ( umask 022; unset TAR_OPTIONS GZIP; command tar -xzf - <&6 ) || exit 80";
+        var o = await RunAsync(op, Copying(size * 3), ct, writes: true);
+        if (o.Exit != 0) throw Failed(o, $"在 {directory} 里解开 {name}");
     }
 
     /// <summary>A name Studio staged: its own names only.</summary>
     static string Staged(string staged) => Regex.IsMatch(staged, "^c[0-9]+-[0-9a-f]{8}$") ? staged : throw new ArgumentException("不是暂存的名称", nameof(staged));
+
+    /// <summary>What Studio staged, taken into root's own directory of this command as <c>in</c> by a rename (nothing of
+    /// the account's is opened: a FIFO would hold the terminal, a link to a device would open it) and used only when it is
+    /// a regular file (85 otherwise). Its content is still the account's: it is copied before it is checked.</summary>
+    static string Take(string staged) => $"command mv -f -- ../{Staged(staged)} ./in || exit 85; test -f ./in && test ! -L ./in || exit 85;";
 
     /// <summary>A name for root's own copies beside a target: hidden, short, new.</summary>
     static string Temporary() => ".forterm-" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(6));

@@ -30,14 +30,15 @@ public sealed record FortPage(IReadOnlyList<FortAsset> Assets, int Total, int Pa
 public sealed record FortTicket(string Sid, string Host, int Port, string Target);
 
 /// <summary>What opens a remote desktop: the bastion's remote desktop service (<see cref="Host"/> and its <c>rdp_port</c>),
-/// the one-time sid and the machine's address as the portal gave them, for the vendor's client.</summary>
-public sealed record FortDesktop(string Sid, string Host, int Port, string Target)
+/// the one-time sid and the machine's address as the portal gave them, for the vendor's client. <see cref="Protocol"/> is
+/// the page's name of the session's protocol: "rdp", or "vnc" for a VNC session, which the page hands over the same way.</summary>
+public sealed record FortDesktop(string Sid, string Host, int Port, string Target, string Protocol = "rdp")
 {
     /// <summary>What the tenantless portal's page opens for it (<c>getSsoClient</c>, <c>window.location.href</c>):
-    /// "isomp://" and the Base64 of "host port mstsc sid rdp target", which the vendor's client (IsompSSO, registered for
-    /// isomp://) takes to start its remote desktop.</summary>
+    /// "isomp://" and the Base64 of "host port mstsc sid protocol target", which the vendor's client (IsompSSO, registered
+    /// for isomp://) takes to start its remote desktop.</summary>
     public string ClientAddress => "isomp://" + Convert.ToBase64String(Encoding.UTF8.GetBytes(
-        $"{Host} {Port.ToString(System.Globalization.CultureInfo.InvariantCulture)} mstsc {Sid} rdp {Target}"));
+        $"{Host} {Port.ToString(System.Globalization.CultureInfo.InvariantCulture)} mstsc {Sid} {Protocol} {Target}"));
 }
 
 /// <summary>Something the portal refused or said; the message is ours or the portal's own, never a secret.
@@ -83,6 +84,8 @@ public sealed class FortPortal : IDisposable
     /// 2026-12-01).</summary>
     public const string WindowsType = "1000000000024";
     const string RdpProtocol = "1000000000008", RdpClient = "1000000000007";
+    /// <summary>VNC: the protocol, and the page's "vnc" client (<c>IsVnc</c>; as recorded 2026-12-02).</summary>
+    const string VncProtocol = "1000000000007", VncClient = "1000000000023";
 
     readonly HttpClient http;
     readonly Uri context;
@@ -842,13 +845,7 @@ public sealed class FortPortal : IDisposable
 
         var version = await PostAsync("sso/get_rdp_version", "", ct);
         if (Loose(version, "fortRDPVersion", "0")) throw new FortPortalException("这台堡垒机的远程桌面要先在网页上选择访问控制（旧的方式），本程序没有适配");
-        var tools = await PostAsync("sso/get_operator_client_by_resource", Raw(("fortSsoClientToolQuery.fortResoureceId", asset.Id), ("fortSsoClientToolQuery.fortResourceTypeId", asset.TypeId), ("fortSsoClientToolQuery.fortAccountId", account.Id)), ct);
-        var client = tools.ValueKind == JsonValueKind.Object && tools.TryGetProperty("client", out var c) && c.ValueKind == JsonValueKind.Array && c.GetArrayLength() > 0 ? c[0] : default;
-        string clients = Text(client, "fortProtocolClient"), protocols = Text(client, "fortOperationsProtocol");
-        if (protocols.Length > 0 && !protocols.Split('|').Any(x => x.Split(':') is [_, var id, ..] && id == RdpProtocol))
-            throw new FortPortalException("这台资产没有开放远程桌面（RDP）");
-        if (clients.Length > 0 && !clients.Split('|').Any(x => x.Split(':')[0] == RdpClient))
-            throw new FortPortalException("堡垒机没有为这台资产配置远程桌面客户端");
+        await ClientOfferedAsync(asset, account, RdpProtocol, RdpClient, "这台资产没有开放远程桌面（RDP）", "堡垒机没有为这台资产配置远程桌面客户端", listed: false, ct);
 
         // getRdpCode: the machine's RDP code (null or "null" is "0"); getRdpCodes: what it allows, the part of each before
         // "-", joined with "-" (a refusal there is only shown by the page, which goes on without them).
@@ -893,18 +890,89 @@ public sealed class FortPortal : IDisposable
             : Raw(("fortSsoVoQuery.fortResoureceId", asset.Id), ("fortSsoVoQuery.fortAccountId", account.Id), ("fortSsoVoQuery.fortIp", fortIp), ("fortSsoVoQuery.fortClientToolId", RdpClient), ("fortSsoVoQuery.clientId", RdpClient),
                 ("ssoMethod", ""), ("selectResourceIp", asset.Ip), ("ssoAccount", "undefined"), ("ssoPwd", "undefined"), ("codes", codes), ("fortSsoVoQuery.fortRdpConsole", "0"),
                 ("func", "undefined%252Cundefined"), ("fortSsoVoQuery.resolution", "adap"), ("vip", vip));
+        return await GraphicSessionAsync(body, account, host, RdpProtocol, "rdp", "远程桌面会话", ct);
+    }
+
+    /// <summary>The names whose VNC the page asks the target's account and password for (<c>ssoHandler</c>'s <c>IsVnc</c>
+    /// branch; <c>$anonymous</c> is not among them there).</summary>
+    static readonly string[] VncTypedAccounts = ["$user", "$user(local)"];
+
+    /// <summary>A one-time sid for the VNC of <paramref name="asset"/> as <paramref name="account"/>, as the tenantless
+    /// portal's page gets one when its "vnc" client (1000000000023) is clicked (recorded 2026-12-02 on a Linux machine;
+    /// <c>sso-list.js</c>: <c>ssoHandler</c>'s <c>IsVnc</c> branch, <c>getSsoVncData</c>, <c>getSsoClient</c>). In its
+    /// order: <c>get_rdp_version</c> (what the page asks as it opens; its "0" is an older way in which the page sends the
+    /// answers otherwise, not done), the machine's clients, the account: <c>$user</c> and <c>$user(local)</c> ask the
+    /// target's account and password (the page's question wants the password only, an empty account is sent empty), any
+    /// other account goes without a question and without <c>is_no_pass</c> (the literal "undefined" for both, which the
+    /// page's <c>fun[0]</c> of "" gives); then the vip, <c>sso/get_sso_graphic</c> with the fields of <c>getSsoVncData</c>
+    /// as recorded, and the sid is registered. The page's <c>getSsoClient</c> hands a VNC session to the vendor's client as
+    /// it hands a remote desktop (the bastion's remote desktop port, "mstsc"), only with "vnc" for the protocol; so the
+    /// client most likely opens it with the remote desktop program (what it does with "vnc" is inside the packed client).
+    /// Studio does not show it itself. The portal with a tenant is not done: no recording of it.</summary>
+    public Task<FortDesktop> OpenVncAsync(FortAsset asset, FortAccount account, string screen, Func<FortAccount, bool, CancellationToken, Task<FortCredentials?>> ask, CancellationToken ct) =>
+        OneAtATimeAsync(() => VncAsync(asset, account, screen, ask, ct), ct);
+
+    async Task<FortDesktop> VncAsync(FortAsset asset, FortAccount account, string screen, Func<FortAccount, bool, CancellationToken, Task<FortCredentials?>> ask, CancellationToken ct)
+    {
+        if (sshPort == 0) throw new FortPortalException("还没有登录堡垒机");
+        if (!tenantless) throw new FortPortalException("填了租户的这一版堡垒机门户还没有适配 VNC（还没有它打开 VNC 的录制）");
+        if (account.Id.Length == 0) throw new FortPortalException("堡垒机没有给出这个账号的编号，无法打开会话");
+        if (rdpPort == 0) throw new FortPortalException("堡垒机网页给出的远程桌面端口不对，没有打开");
+        if (!Regex.IsMatch(screen, @"^[1-9]\d{0,4}\*[1-9]\d{0,4}$")) throw new ArgumentException("屏幕大小应当是“宽*高”", nameof(screen));
+
+        var version = await PostAsync("sso/get_rdp_version", "", ct);
+        if (Loose(version, "fortRDPVersion", "0")) throw new FortPortalException("这台堡垒机的图形会话用的是旧的方式，本程序没有适配 VNC");
+        // Every row but a Windows machine's has the button: only a machine whose list names VNC and its client goes on (the
+        // page shows the "vnc" client only then).
+        await ClientOfferedAsync(asset, account, VncProtocol, VncClient, "这台资产没有开放 VNC", "堡垒机没有为这台资产配置 VNC 客户端", listed: true, ct);
+
+        // getSsoVncData: what the question returned, or "" (func[0] and func[1] undefined, sent as "undefined").
+        string targetUser = "undefined", pw = "undefined";
+        if (VncTypedAccounts.Contains(account.Name))
+        {
+            var typed = await ask(account, false, ct);
+            if (typed == null) throw new FortPortalException("没有打开（没有填写目标主机的账号和密码）");
+            if (typed.Password.Length == 0) throw new FortPortalException("密码不能为空");
+            // The page encodes only what is not "": an empty account goes empty.
+            targetUser = typed.User.Length == 0 ? "" : Uri.EscapeDataString(Uri.EscapeDataString(FortCrypto.Encode64(typed.User)));
+            pw = Uri.EscapeDataString(Uri.EscapeDataString(FortCrypto.Encode64(typed.Password)));
+        }
+        var (vip, host) = await VipAsync(ct);
+        string body = Raw(("fortSsoVoQuery.fortResoureceId", asset.Id), ("fortSsoVoQuery.fortAccountId", account.Id), ("fortSsoVoQuery.fortIp", fortIp), ("fortSsoVoQuery.fortClientToolId", VncClient), ("fortSsoVoQuery.clientId", VncClient),
+            ("ssoPwd", pw), ("ssoAccount", targetUser), ("selectResourceIp", asset.Ip), ("isConsole", "0"), ("vip", vip), ("fortSsoVoQuery.resolution", screen));
+        // Spaced as a Latin word is in the messages.
+        return await GraphicSessionAsync(body, account, host, VncProtocol, "vnc", " VNC 会话", ct);
+    }
+
+    /// <summary>The machine's clients (<c>sso/get_operator_client_by_resource</c>, as the page asks them when a row opens):
+    /// a list that leaves out <paramref name="protocol"/> or <paramref name="client"/> stops with what is said. A list the
+    /// portal does not give is passed over, unless <paramref name="listed"/>: then both must be in it.</summary>
+    async Task ClientOfferedAsync(FortAsset asset, FortAccount account, string protocol, string client, string noProtocol, string noClient, bool listed, CancellationToken ct)
+    {
+        var tools = await PostAsync("sso/get_operator_client_by_resource", Raw(("fortSsoClientToolQuery.fortResoureceId", asset.Id), ("fortSsoClientToolQuery.fortResourceTypeId", asset.TypeId), ("fortSsoClientToolQuery.fortAccountId", account.Id)), ct);
+        var first = tools.ValueKind == JsonValueKind.Object && tools.TryGetProperty("client", out var c) && c.ValueKind == JsonValueKind.Array && c.GetArrayLength() > 0 ? c[0] : default;
+        string clients = Text(first, "fortProtocolClient"), protocols = Text(first, "fortOperationsProtocol");
+        if ((listed || protocols.Length > 0) && !protocols.Split('|').Any(x => x.Split(':') is [_, var id, ..] && id == protocol)) throw new FortPortalException(noProtocol);
+        if ((listed || clients.Length > 0) && !clients.Split('|').Any(x => x.Split(':')[0] == client)) throw new FortPortalException(noClient);
+    }
+
+    /// <summary><c>sso/get_sso_graphic</c> with <paramref name="body"/>, and the sid it hands out registered
+    /// (<c>process/set_double_approval_sid</c>, without an action token), for the vendor's client. The session must be of
+    /// <paramref name="protocol"/> (<c>getSsoClient</c> hands RDP and VNC to "mstsc" alike, the client takes the fields at
+    /// spaces). <paramref name="noun"/> names the session in what is said.</summary>
+    async Task<FortDesktop> GraphicSessionAsync(string body, FortAccount account, string host, string protocol, string protocolName, string noun, CancellationToken ct)
+    {
         var answer = await PostAsync("sso/get_sso_graphic", body, ct);
-        if (Errors(answer) is { Length: > 0 } refused) throw new FortPortalException("堡垒机没有给出远程桌面会话：" + refused);
-        if (Present(answer, "errorMessage")) throw new FortPortalException("堡垒机没有给出远程桌面会话（没有说明原因）");
-        if (!(answer.ValueKind == JsonValueKind.Object && answer.TryGetProperty("fortSsoVoQuery", out var vo)) || vo.ValueKind != JsonValueKind.Object) throw new FortPortalException("堡垒机没有给出远程桌面会话（协议代理异常）");
+        if (Errors(answer) is { Length: > 0 } refused) throw new FortPortalException($"堡垒机没有给出{noun}：" + refused);
+        if (Present(answer, "errorMessage")) throw new FortPortalException($"堡垒机没有给出{noun}（没有说明原因）");
+        if (!(answer.ValueKind == JsonValueKind.Object && answer.TryGetProperty("fortSsoVoQuery", out var vo)) || vo.ValueKind != JsonValueKind.Object) throw new FortPortalException($"堡垒机没有给出{noun}（协议代理异常）");
         string sid = Text(vo, "sid"), target = Text(vo, "fortResourceIp");
         if (!SidShape.IsMatch(sid)) throw new FortPortalException("堡垒机给出的会话编号不是预期的格式，没有打开");
-        // getSsoClient makes a remote desktop of RDP only; the client takes the fields at spaces.
-        if (Text(vo, "fortOperationsProtocolId") != RdpProtocol) throw new FortPortalException("堡垒机给出的不是远程桌面会话，没有打开");
+        if (Text(vo, "fortOperationsProtocolId") != protocol) throw new FortPortalException($"堡垒机给出的不是{noun}，没有打开");
         if (!TargetShape.IsMatch(target)) throw new FortPortalException("堡垒机给出的目标地址不是预期的格式，没有打开");
         var registered = await PostAsync("process/set_double_approval_sid", Form(("sid", sid), ("fortAccountId", Text(vo, "fortAccountId") is { Length: > 0 } a ? a : account.Id)), ct);
         if (Errors(registered) is { Length: > 0 } notRegistered) throw new FortPortalException("堡垒机没有登记这次会话：" + notRegistered);
-        return new FortDesktop(sid, host, rdpPort, target);
+        return new FortDesktop(sid, host, rdpPort, target, protocolName);
     }
 
     /// <summary>The name the page puts into its question for a preset account: its first "\" made "/" (ssoHandler), then
