@@ -254,6 +254,10 @@ public sealed class Alpha17Tests
         // Declined: the archive stays, nothing more is typed.
         string before = typed();
         h.Interaction.OnConfirm = title => { if (title == "在终端里解压") h.Interaction.ConfirmAnswer = false; };
+        // The listing the upload's end started must have come back first: a refresh while a listing of the same directory
+        // is still answered takes that listing (Core's RemoteDirectoryCatalog), which was read before "第二" was made.
+        // Windows CI met that once (2026-12-03, run 47064418841); a fixture that answers listings late does it every time.
+        await Pump(() => w.FileRoots.Any(n => n.Name == "工程.tar.gz"), TimeSpan.FromSeconds(5));
         fixture.Command("mkdir 第二");
         w.SelectedNode = null;
         w.RefreshDirectoryCommand.Execute(null);
