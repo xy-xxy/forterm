@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Builds the macOS disk image of Studio from files that are already published.
 
-  package-studio-mac.py 0.4.0-alpha.28                          from artifacts/studio-<ver>-osx-arm64
-  package-studio-mac.py 0.4.0-alpha.28 --payload DIR --output FILE
+  package-studio-mac.py 0.4.0-alpha.29                          from artifacts/studio-<ver>-osx-arm64
+  package-studio-mac.py 0.4.0-alpha.29 --payload DIR --output FILE
 
 The image holds "Forterm Studio.app" (the published folder as it is in Contents/MacOS, so the four entries stay next to
 each other; licenses in Contents/Resources; the icon from Assets/forterm.ico), a link to /Applications and 安装说明.txt.

@@ -244,15 +244,35 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
     public ICommand DismissNoticeCommand { get; }
     public ICommand OpenSettingsCommand { get; }
 
-    /// <summary>A session the fort portal handed out ("堡垒机"): opened exactly as the vendor's client starts Xshell or
-    /// Xftp for it, through the controller's own path — the sid as the user, two apostrophes as the password. Says what
-    /// came of it as soon as the part asked for is there (the terminal for SSH, the files for SFTP), or connecting has
-    /// ended: the rest (a file channel that a bastion leaves unanswered on a terminal route) goes on in the session.</summary>
+    internal static string BastionLaunchUrl(Services.Bastion.FortTicket ticket, bool files)
+    {
+        if (string.IsNullOrEmpty(ticket.Sid) || ticket.Sid.Length > 4096 || ticket.Password == null || ticket.Password.Length > 4096
+            || string.IsNullOrEmpty(ticket.Host) || ticket.Port is < 1 or > 65535
+            || ticket.Sid.Any(char.IsControl) || ticket.Password.Any(char.IsControl))
+            throw new Services.Bastion.FortPortalException("堡垒机给出的会话包含无效字符");
+        bool bracketed = ticket.Host.StartsWith('[') && ticket.Host.EndsWith(']');
+        string bareHost = bracketed ? ticket.Host[1..^1] : ticket.Host;
+        if (bareHost.Length is 0 or > 255 || bareHost.Any(c => char.IsControl(c) || char.IsWhiteSpace(c))
+            || bareHost.IndexOfAny(['@', '/', '\\', '?', '#', '%', '[', ']']) >= 0)
+            throw new Services.Bastion.FortPortalException("堡垒机给出的会话包含无效字符");
+        var hostKind = Uri.CheckHostName(bareHost);
+        bool validHost = bareHost.Contains(':')
+            ? hostKind == UriHostNameType.IPv6
+            : !bracketed && hostKind is UriHostNameType.IPv4 or UriHostNameType.Dns;
+        if (!validHost)
+            throw new Services.Bastion.FortPortalException("堡垒机给出的会话包含无效字符");
+        // An IPv6 address in brackets once (Uri.Host of the portal already has them).
+        string host = hostKind == UriHostNameType.IPv6 ? "[" + bareHost + "]" : bareHost;
+        return (files ? "sftp" : "ssh") + "://" + Uri.EscapeDataString(ticket.Sid) + ":" + Uri.EscapeDataString(ticket.Password) + "@" + host + ":" + ticket.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>A session a bastion portal handed out ("堡垒机"): opened through the controller's own launch path so tickets
+    /// are never reused. Says what came of it as soon as the part asked for is there (the terminal for SSH, the files for SFTP),
+    /// or connecting has ended: the rest (a file channel that a bastion leaves unanswered on a terminal route) goes on in the
+    /// session.</summary>
     internal async Task<string> OpenBastionTicketAsync(Services.Bastion.FortTicket ticket, bool files, string title)
     {
-        // An IPv6 address in brackets once (Uri.Host of the portal already has them).
-        string host = ticket.Host.Contains(':') && !ticket.Host.StartsWith('[') ? "[" + ticket.Host + "]" : ticket.Host;
-        string url = (files ? "sftp" : "ssh") + "://" + ticket.Sid + ":''@" + host + ":" + ticket.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string url = BastionLaunchUrl(ticket, files);
         var plan = LaunchPlan.Parse(files ? ["--entry=xftp", "-newtab", title, "-url", url] : ["--entry=xshell", "-newtab", title, "-url", url]);
         if (plan.Error.Length > 0 || plan.Connection == null) throw new Services.Bastion.FortPortalException("堡垒机给出的会话无法打开：" + plan.Error);
         var added = new TaskCompletionSource<WorkspaceViewModel>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -354,7 +374,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
     /// is confirmed first; transfers then get a bounded chance to clean up.</summary>
     public bool NeedsCloseConfirmation => Workspaces.Any(w => w.NeedsCloseConfirmation) || Home.Tunnels?.RunningCount > 0;
     /// <summary>Closing has something to do first: confirmations, or bastion logins to leave (which asks nothing).</summary>
-    public bool NeedsCloseWork => NeedsCloseConfirmation || Bastions.HasLogins;
+    public bool NeedsCloseWork => NeedsCloseConfirmation || Bastions.HasLogins || Bastions.HasLeaving;
 
     public async Task<bool> ConfirmCloseAllAsync()
     {

@@ -94,6 +94,8 @@ internal sealed class LoopbackFixture : IDisposable
     public static LoopbackFixture Ssh(IDictionary<string, string>? environment = null) => new("ssh_fixture.py", environment);
     /// <summary>A stand-in for a fort bastion portal (HTTPS on 127.0.0.1, a certificate of its own).</summary>
     public static LoopbackFixture Fort(IDictionary<string, string>? environment = null) => new("fort_portal_fixture.py", environment);
+    /// <summary>A stand-in for a Yab (/3.0/) cloud bastion portal (HTTPS on 127.0.0.1, a certificate of its own).</summary>
+    public static LoopbackFixture Yab(IDictionary<string, string>? environment = null) => new("yab_portal_fixture.py", environment);
 
     /// <summary>Counters recorded by the fixture (auth, shells, shell input as hex, forwards, TERM).</summary>
     public JsonElement Stats()
@@ -197,10 +199,27 @@ internal sealed class ScriptedInteraction(params string[][] answers) : IStudioIn
     /// it says (null: started).</summary>
     public string? DesktopMissing { get; set; }
     public List<string> DesktopsStarted { get; } = new();
+    public List<(string Vendor, string Address)> VendorDesktopsStarted { get; } = new();
     public string? DesktopStartFails { get; set; }
     public string Screen { get; set; } = "1600*900";
-    public string? DesktopClientMissing() => DesktopMissing;
-    public Task<string?> StartDesktopClientAsync(string address) { DesktopsStarted.Add(address); return Task.FromResult(DesktopStartFails); }
+    /// <summary>What a VNC session is told instead of <see cref="DesktopMissing"/> (null: the same).</summary>
+    public string? VncMissing { get; set; }
+    public List<bool> DesktopAsks { get; } = new();
+    public List<(string Vendor, bool Vnc)> VendorDesktopAsks { get; } = new();
+    public string? DesktopClientMissing(bool vnc, string vendor = Services.Bastion.BastionVendor.Fort) { DesktopAsks.Add(vnc); VendorDesktopAsks.Add((vendor, vnc)); return vnc ? VncMissing ?? DesktopMissing : DesktopMissing; }
+    public Task<string?> StartDesktopClientAsync(string address, string vendor = Services.Bastion.BastionVendor.Fort)
+    {
+        if (Services.Bastion.BastionVendor.ValidateDesktopAddress(vendor, address) is { } invalid) return Task.FromResult<string?>(invalid);
+        DesktopsStarted.Add(address);
+        VendorDesktopsStarted.Add((vendor, address));
+        return Task.FromResult(DesktopStartFails);
+    }
+    /// <summary>The macOS trial (remote desktops to Windows App): off unless a test turns it on; what it was handed, and
+    /// what starting it says (null: started).</summary>
+    public bool DesktopByWindowsApp { get; set; }
+    public List<string> WindowsAppStarted { get; } = new();
+    public string? WindowsAppFails { get; set; }
+    public Task<string?> StartWindowsAppAsync(string address) { WindowsAppStarted.Add(address); return Task.FromResult(WindowsAppFails); }
     public string ScreenSize() => Screen;
     public AccountsViewModel? AccountsShown { get; private set; }
     public void ShowAccounts(AccountsViewModel accounts) => AccountsShown = accounts;

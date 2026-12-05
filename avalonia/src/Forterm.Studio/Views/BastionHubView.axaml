@@ -217,10 +217,19 @@
                     </ComboBox.ItemTemplate>
                   </ComboBox>
                   <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="12,0,0,0">
-                    <Button Classes="connect" Content="SSH" Command="{Binding SshCommand}" IsEnabled="{Binding Owner.IsIdle}" IsVisible="{Binding IsTerminal}" ToolTip.Tip="在 Forterm 里打开终端（双击这一行也可以）" AutomationProperties.Name="SSH"/>
-                    <Button Classes="tool" Content="SFTP" Command="{Binding SftpCommand}" IsEnabled="{Binding Owner.IsIdle}" IsVisible="{Binding IsTerminal}" ToolTip.Tip="在 Forterm 里打开文件会话" AutomationProperties.Name="SFTP"/>
-                    <Button Classes="tool" Content="VNC" Command="{Binding VncCommand}" IsEnabled="{Binding Owner.IsIdle}" IsVisible="{Binding OffersVnc}" ToolTip.Tip="交给堡垒机的客户端（IsompSSO）打开这台机器的 VNC" AutomationProperties.Name="VNC"/>
-                    <Button Classes="connect" Content="远程桌面" Command="{Binding DesktopCommand}" IsEnabled="{Binding Owner.IsIdle}" IsVisible="{Binding IsDesktop}" ToolTip.Tip="交给堡垒机的客户端（IsompSSO）打开远程桌面（双击这一行也可以）" AutomationProperties.Name="远程桌面"/>
+                    <Button Classes="connect" Content="SSH" Command="{Binding SshCommand}" IsEnabled="{Binding Owner.IsIdle}" IsVisible="{Binding CanSsh}" ToolTip.Tip="在 Forterm 里打开终端（双击这一行也可以）" AutomationProperties.Name="SSH"/>
+                    <Button Classes="tool" Content="SFTP" Command="{Binding SftpCommand}" IsEnabled="{Binding Owner.IsIdle}" IsVisible="{Binding CanSftp}" ToolTip.Tip="在 Forterm 里打开文件会话" AutomationProperties.Name="SFTP"/>
+                    <Button Classes="tool" Content="VNC" Command="{Binding VncCommand}" IsEnabled="{Binding Owner.IsIdle}" IsVisible="{Binding OffersVnc}" ToolTip.Tip="{Binding Owner.VncTip}" AutomationProperties.Name="VNC"/>
+                    <Border Background="{DynamicResource St.AccentSoft}" CornerRadius="4" Padding="6,2" VerticalAlignment="Center" ToolTip.Tip="{Binding Owner.DesktopTip}" AutomationProperties.Name="试验">
+                      <Border.IsVisible>
+                        <MultiBinding Converter="{x:Static BoolConverters.And}">
+                          <Binding Path="IsDesktop"/>
+                          <Binding Path="Owner.DesktopTrial"/>
+                        </MultiBinding>
+                      </Border.IsVisible>
+                      <TextBlock Text="试验" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource St.Accent}"/>
+                    </Border>
+                    <Button Classes="connect" Content="远程桌面" Command="{Binding DesktopCommand}" IsEnabled="{Binding Owner.IsIdle}" IsVisible="{Binding IsDesktop}" ToolTip.Tip="{Binding Owner.DesktopTip}" AutomationProperties.Name="远程桌面"/>
                   </StackPanel>
                 </Grid>
               </DataTemplate>

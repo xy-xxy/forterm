@@ -95,23 +95,32 @@ public sealed class DialogInteraction(Func<Window?> owner) : IStudioInteraction
             await window.Launcher.LaunchUriAsync(uri);
     });
 
-    public string? DesktopClientMissing()
+    public string? DesktopClientMissing(bool vnc, string vendor = Bastion.BastionVendor.Fort)
     {
-        if (!OperatingSystem.IsWindows()) return "远程桌面和 VNC 都要交给堡垒机的客户端（IsompSSO）打开，只能在 Windows 上用";
-        // What its isomp.reg / isomp.bat register: isomp\shell\open\command → "…\sso.exe" "%1".
+        if (Bastion.BastionVendor.DesktopClient(vendor) is not { } spec) return "当前堡垒机类型不支持打开远程桌面或 VNC";
+        if (OperatingSystem.IsMacOS())
+        {
+            if (!vnc && vendor == Bastion.BastionVendor.Fort)
+                return MacApps.Has(MacApps.WindowsApp) ? null : "Mac 上的远程桌面（试验）要用 Windows App 打开，这台 Mac 上没有找到它（App Store 里可以下载）";
+            return vnc
+                ? $"Mac 上还不能打开 VNC：VNC 要交给堡垒机的客户端（{spec.ClientName}）打开，只能在 Windows 上用"
+                : $"Mac 上还不能打开远程桌面：远程桌面要交给堡垒机的客户端（{spec.ClientName}）打开，只能在 Windows 上用";
+        }
+        if (!OperatingSystem.IsWindows()) return $"远程桌面和 VNC 都要交给堡垒机的客户端（{spec.ClientName}）打开，只能在 Windows 上用";
+        // What the vendor's client registers under HKCR (e.g. isomp\shell\open\command → "…\sso.exe" "%1").
         try
         {
-            using var command = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(@"isomp\shell\open\command");
+            using var command = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(spec.WindowsRegistrySubKey);
             if (command?.GetValue("") is string { Length: > 0 }) return null;
         }
         catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { }
-        return "这台电脑上没有装堡垒机的客户端（IsompSSO，堡垒机网页上可以下载），远程桌面和 VNC 都要交给它打开";
+        return $"这台电脑上没有装堡垒机的客户端（{spec.ClientName}，堡垒机网页上可以下载），远程桌面和 VNC 都要交给它打开";
     }
 
-    public Task<string?> StartDesktopClientAsync(string address) => Dispatcher.UIThread.InvokeAsync<string?>(() =>
+    public Task<string?> StartDesktopClientAsync(string address, string vendor = Bastion.BastionVendor.Fort) => Dispatcher.UIThread.InvokeAsync<string?>(() =>
     {
-        // Only what FortDesktop.ClientAddress makes: isomp:// and Base64. System.Uri would lower-case it as a host.
-        if (!System.Text.RegularExpressions.Regex.IsMatch(address, @"^isomp://[A-Za-z0-9+/=]{1,4096}\z")) return "地址不是 isomp://";
+        // Only what the vendor's allow-list permits (e.g. isomp:// and Base64). System.Uri would lower-case it as a host.
+        if (Bastion.BastionVendor.ValidateDesktopAddress(vendor, address) is { } invalid) return invalid;
         try
         {
             using var started = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(address) { UseShellExecute = true });
@@ -121,6 +130,30 @@ public sealed class DialogInteraction(Func<Window?> owner) : IStudioInteraction
         catch (System.ComponentModel.Win32Exception e) { return $"{new System.ComponentModel.Win32Exception(e.NativeErrorCode).Message}（错误 {e.NativeErrorCode}）"; }
         catch (Exception e) when (e is InvalidOperationException or PlatformNotSupportedException) { return "系统没有打开它"; }
     }).GetTask();
+
+    public bool DesktopByWindowsApp => OperatingSystem.IsMacOS();
+
+    public async Task<string?> StartWindowsAppAsync(string address)
+    {
+        if (!OperatingSystem.IsMacOS()) return "只在 Mac 上交给 Windows App";
+        if (!Bastion.FortDesktop.IsWindowsAppAddress(address)) return "地址不是给 Windows App 的 rdp://";
+        // open(1) with Windows App named, the address as one argument (no shell); what it prints is not shown: it may
+        // repeat the address, i.e. the one-time sid.
+        var start = new System.Diagnostics.ProcessStartInfo("/usr/bin/open") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (string argument in new[] { "-b", MacApps.WindowsApp, address }) start.ArgumentList.Add(argument);
+        try
+        {
+            using var open = System.Diagnostics.Process.Start(start);
+            if (open == null) return "系统没有启动 open";
+            var said = Task.WhenAll(open.StandardOutput.ReadToEndAsync(), open.StandardError.ReadToEndAsync());
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            try { await open.WaitForExitAsync(limit.Token); }
+            catch (OperationCanceledException) { return "open 20 秒没有结束"; }
+            await said;
+            return open.ExitCode == 0 ? null : $"open 没有打开 Windows App（退出码 {open.ExitCode}）";
+        }
+        catch (System.ComponentModel.Win32Exception e) { return $"{new System.ComponentModel.Win32Exception(e.NativeErrorCode).Message}（错误 {e.NativeErrorCode}）"; }
+    }
 
     public string ScreenSize()
     {

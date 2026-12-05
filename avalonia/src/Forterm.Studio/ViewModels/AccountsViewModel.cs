@@ -243,11 +243,13 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
             }
             var account = (existing ?? new BastionAccount()) with
             {
+                Vendor = kind.Vendor,
                 Name = EditName.Trim(),
                 PortalUrl = EditUrl.Trim(),
                 // The kind without a tenant: whatever was typed before switching is not kept.
                 TenantName = kind.NeedsTenant ? EditTenant.Trim() : "",
-                // Another portal: the certificate the user trusted was that one's.
+                // Another portal (or vendor): what was chosen for the old machines goes; the certificate was the old address's.
+                Choices = existing != null && (!SamePortal(existing.PortalUrl, EditUrl.Trim()) || existing.Vendor != kind.Vendor) ? new Dictionary<string, string>() : existing?.Choices ?? new Dictionary<string, string>(),
                 CertificatePin = existing != null && !SamePortal(existing.PortalUrl, EditUrl.Trim()) ? "" : existing?.CertificatePin ?? "",
                 Username = EditUser.Trim(),
                 Note = EditNote.Trim(),
@@ -265,9 +267,10 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
             // What the "堡垒机" tab kept meanwhile (target logins, choices, a certificate just trusted) stays.
             if (existing != null && store.Find(account.Id) is { } latest)
             {
-                bool same = SamePortal(latest.PortalUrl, account.PortalUrl);
-                // Another portal: its machines are others; what was chosen for the old ones goes (the logins stay, chosen anew).
-                account = account with { Logins = latest.Logins, Choices = same ? latest.Choices : new Dictionary<string, string>(), CertificatePin = same ? latest.CertificatePin : "" };
+                bool sameUrl = SamePortal(latest.PortalUrl, account.PortalUrl);
+                bool samePortal = sameUrl && latest.Vendor == account.Vendor;
+                // Another portal (or vendor): its machines are others; what was chosen for the old ones goes (the logins stay, chosen anew).
+                account = account with { Logins = latest.Logins, Choices = samePortal ? latest.Choices : new Dictionary<string, string>(), CertificatePin = sameUrl ? latest.CertificatePin : "" };
             }
             store.Upsert(account);
             IsEditing = false;

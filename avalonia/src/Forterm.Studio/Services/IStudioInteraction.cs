@@ -51,13 +51,23 @@ public interface IStudioInteraction
     /// <summary>Opens an http(s) address in the system browser (explicit user action).</summary>
     Task OpenUrlAsync(string url);
 
-    /// <summary>Why the bastion vendor's own client (IsompSSO, which the portal's page hands its isomp:// addresses to) cannot
-    /// open a remote desktop on this computer (not Windows, not installed); null when it can.</summary>
-    string? DesktopClientMissing();
+    /// <summary>Why a remote desktop (or with <paramref name="vnc"/> a VNC session) cannot be opened on this computer: on
+    /// Windows the bastion vendor's own client (e.g. IsompSSO, which the portal's page hands its isomp:// addresses to) is not
+    /// installed; on macOS (<see cref="DesktopByWindowsApp"/>) Windows App is not, or it is VNC or another vendor; elsewhere
+    /// neither is there. Null when it can.</summary>
+    string? DesktopClientMissing(bool vnc, string vendor = Bastion.BastionVendor.Fort);
 
-    /// <summary>Hands an isomp:// address to that client, as the page's <c>window.location.href</c> does (explicit user
-    /// action); null when the system started it, otherwise what it said.</summary>
-    Task<string?> StartDesktopClientAsync(string address);
+    /// <summary>Hands a validated client address to <paramref name="vendor"/>'s client, as the page's <c>window.location.href</c>
+    /// does (explicit user action); null when the system started it, otherwise what it said (never the address).</summary>
+    Task<string?> StartDesktopClientAsync(string address, string vendor = Bastion.BastionVendor.Fort);
+
+    /// <summary>macOS (alpha.29, a trial): remote desktops go to Windows App (<see cref="Bastion.FortDesktop.WindowsAppAddress"/>)
+    /// instead of the vendor's client, which has no Mac version.</summary>
+    bool DesktopByWindowsApp { get; }
+
+    /// <summary>Hands such an rdp:// address to Windows App (explicit user action); null when it was started, otherwise
+    /// what went wrong (never the address: it holds the one-time sid).</summary>
+    Task<string?> StartWindowsAppAsync(string address);
 
     /// <summary>The size of the screen Studio is on as a page's <c>window.screen</c> gives it: "width*height" in
     /// device-independent pixels.</summary>

@@ -27,7 +27,7 @@ public sealed class BastionAccountItem : ObservableObject
     public string Detail => account.Username + (account.TenantName.Length > 0 ? " · " + account.TenantName : "");
     public string Portal => Uri.TryCreate(account.PortalUrl, UriKind.Absolute, out var uri) ? uri.Authority : account.PortalUrl;
     /// <summary>The tenant, or that there is none: then the portal whose login page has none is spoken.</summary>
-    public string Tenant => account.TenantName.Trim().Length > 0 ? account.TenantName : "无（登录页没有租户一栏）";
+    public string Tenant => account.TenantName.Trim().Length > 0 ? account.TenantName : account.Vendor == BastionVendor.Fort ? "无（登录页没有租户一栏）" : "无";
     /// <summary>The kind of bastion (<see cref="BastionKind"/>), as chosen in the account.</summary>
     public string Kind => BastionKind.Of(account).Label;
     public bool NeedsTenant => BastionKind.Of(account).NeedsTenant;
@@ -48,7 +48,7 @@ public sealed class BastionHubViewModel : ObservableObject, IDisposable
     readonly CredentialStore credentials;
     readonly IStudioInteraction ui;
     readonly Func<FortTicket, bool, string, Task<string>> open;
-    readonly Func<Uri, string?, FortPortal>? connect;
+    readonly Func<BastionAccount, Uri, string?, IBastionPortal>? connect;
     readonly Action onChanged;
     readonly List<Task> leaving = new();
     BastionAccountItem? selected;
@@ -57,7 +57,7 @@ public sealed class BastionHubViewModel : ObservableObject, IDisposable
     /// <param name="open">Opens a session with a ticket (SFTP when the flag is set; the text is the title) and says what
     /// came of it.</param>
     public BastionHubViewModel(AccountStore store, CredentialStore credentials, IStudioInteraction ui, Func<FortTicket, bool, string, Task<string>> open,
-        Func<Uri, string?, FortPortal>? connect = null)
+        Func<BastionAccount, Uri, string?, IBastionPortal>? connect = null)
     {
         this.store = store;
         this.credentials = credentials;
@@ -90,6 +90,11 @@ public sealed class BastionHubViewModel : ObservableObject, IDisposable
     public bool HasAccounts => Items.Count > 0;
     /// <summary>Some portal is logged in: closing the program leaves it first.</summary>
     public bool HasLogins => Items.Any(i => i.IsLoggedIn);
+    /// <summary>Some background logout from a removed or vendor-switched account has not finished yet.</summary>
+    internal bool HasLeaving
+    {
+        get { lock (leaving) { leaving.RemoveAll(t => t.IsCompleted); return leaving.Count > 0; } }
+    }
     /// <summary>"堡垒机账户": add, edit, remove accounts (set by the main view model).</summary>
     public ICommand? ManageCommand { get; set; }
     /// <summary>The same, starting a new account.</summary>
@@ -126,7 +131,18 @@ public sealed class BastionHubViewModel : ObservableObject, IDisposable
             if (item == null) Items.Insert(Math.Min(i, Items.Count), item = new BastionAccountItem(accounts[i]));
             else
             {
-                if (item.Account != accounts[i]) { item.Account = accounts[i]; item.Session?.Update(accounts[i]); }
+                if (item.Account != accounts[i])
+                {
+                    bool vendorChanged = item.Account.Vendor != accounts[i].Vendor;
+                    item.Account = accounts[i];
+                    if (vendorChanged && item.Session is { } oldSession)
+                    {
+                        Leave(oldSession);
+                        item.Session = ReferenceEquals(selected, item) ? Create(item) : null;
+                        if (ReferenceEquals(selected, item)) Raise(nameof(Current));
+                    }
+                    else item.Session?.Update(accounts[i]);
+                }
                 int at = Items.IndexOf(item);
                 if (at != i && i < Items.Count) Items.Move(at, i);
             }
@@ -143,7 +159,7 @@ public sealed class BastionHubViewModel : ObservableObject, IDisposable
     void Leave(BastionAssetsViewModel session)
     {
         session.Dispose();
-        lock (leaving) leaving.Add(session.Closed);
+        lock (leaving) { leaving.RemoveAll(t => t.IsCompleted); leaving.Add(session.Closed); }
     }
 
     /// <summary>Closing the program: every login is left, waiting at most <paramref name="limit"/>.</summary>
@@ -155,7 +171,7 @@ public sealed class BastionHubViewModel : ObservableObject, IDisposable
         if (selected != null) selected.Session = Create(selected);
         Raise(nameof(Current));
         Task[] all;
-        lock (leaving) all = leaving.ToArray();
+        lock (leaving) { leaving.RemoveAll(t => t.IsCompleted); all = leaving.ToArray(); }
         await Task.WhenAny(Task.WhenAll(all), Task.Delay(limit));
     }
 

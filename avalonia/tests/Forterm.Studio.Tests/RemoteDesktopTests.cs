@@ -18,13 +18,13 @@ namespace Forterm.Studio.Tests;
 /// Everything is on 127.0.0.1; no client is started.</summary>
 public sealed class RemoteDesktopTests
 {
-    const string User = "synthetic-user", Password = "synthetic-password", Sid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    internal const string User = "synthetic-user", Password = "synthetic-password", Sid = "0f8fad5b-d9cb-469f-a165-70867728950e";
     const string Screen = "1600*900";
 
     static Task<string?> NoCode(CancellationToken _) => throw new Xunit.Sdk.XunitException("this portal asks for no code");
     static Task<FortCredentials?> NoQuestion(FortAccount a, bool fixedName, CancellationToken _) => throw new Xunit.Sdk.XunitException("nothing should be asked for " + a.Name);
 
-    static LoopbackFixture Fort(params (string Name, string Value)[] settings)
+    internal static LoopbackFixture Fort(params (string Name, string Value)[] settings)
     {
         var environment = new Dictionary<string, string> { ["FORT_TENANTLESS"] = "1", ["FORT_WINDOWS"] = "1", ["FORT_SID"] = Sid };
         foreach (var (name, value) in settings) environment[name] = value;
@@ -33,7 +33,7 @@ public sealed class RemoteDesktopTests
 
     static FortPortal Portal(LoopbackFixture fort) => new(new Uri($"https://127.0.0.1:{fort.Port}/fort/login"), fort.Fingerprint);
     static List<string> Strings(LoopbackFixture fort, string name) => fort.Stats().GetProperty(name).EnumerateArray().Select(c => c.GetString()!).ToList();
-    static List<JsonElement> Desktops(LoopbackFixture fort) => fort.Stats().GetProperty("desktops").EnumerateArray().ToList();
+    internal static List<JsonElement> Desktops(LoopbackFixture fort) => fort.Stats().GetProperty("desktops").EnumerateArray().ToList();
     static FortAccount Named(FortAsset asset, string name) => asset.Accounts.Single(a => a.Name == name);
 
     static void Clean(LoopbackFixture fort)
@@ -258,14 +258,14 @@ public sealed class RemoteDesktopTests
 
     // ---------- the "堡垒机" tab ----------
 
-    static async Task Pump(Func<bool> until, int seconds = 15)
+    internal static async Task Pump(Func<bool> until, int seconds = 15)
     {
         var end = DateTime.UtcNow + TimeSpan.FromSeconds(seconds);
         while (DateTime.UtcNow < end && !until()) { Dispatcher.UIThread.RunJobs(); await Task.Delay(20); }
         Dispatcher.UIThread.RunJobs();
     }
 
-    static async Task<BastionAccount> Account(StudioHarness h, LoopbackFixture fort)
+    internal static async Task<BastionAccount> Account(StudioHarness h, LoopbackFixture fort)
     {
         var account = new BastionAccount { Name = "合成堡垒机", PortalUrl = $"https://127.0.0.1:{fort.Port}/fort/login", TenantName = "", Username = User, HasPassword = true, CertificatePin = fort.Fingerprint };
         await h.Credentials.SaveAccountSecretAsync(account.Id, "password", Password, CancellationToken.None);
@@ -273,7 +273,7 @@ public sealed class RemoteDesktopTests
         return account;
     }
 
-    static async Task<BastionAssetsViewModel> Machines(StudioHarness h, BastionAccount account, string query)
+    internal static async Task<BastionAssetsViewModel> Machines(StudioHarness h, BastionAccount account, string query)
     {
         var assets = new BastionAssetsViewModel(account, h.Model.Accounts, h.Credentials, h.Interaction, (_, _, title) => Task.FromResult("已打开 " + title));
         assets.LoginCommand.Execute(null);
@@ -404,6 +404,9 @@ public sealed class RemoteDesktopTests
             var button = Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(window).OfType<Avalonia.Controls.Button>().First(b => b.Content as string == "远程桌面" && b.IsEffectivelyVisible);
             Assert.True(Avalonia.VisualExtensions.TranslatePoint(button, new Avalonia.Point(button.Bounds.Width, 0), window)!.Value.X <= window.Bounds.Width, "远程桌面 outside the window");
             Assert.True(button.Bounds.Width >= 60, "远程桌面 is cut");
+            // Not on a Mac (the trial): no "试验" beside it, and its tip names the vendor's client.
+            Assert.DoesNotContain(Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(window).OfType<Avalonia.Controls.Border>(), b => Avalonia.Automation.AutomationProperties.GetName(b) == "试验" && b.IsEffectivelyVisible);
+            Assert.Equal("交给堡垒机的客户端（IsompSSO）打开远程桌面（双击这一行也可以）", Avalonia.Controls.ToolTip.GetTip(button));
             window.CaptureRenderedFrame()!.Save(Path.Combine(Paths.Evidence, "bastion-tab-desktop.png"));
         }
         finally { window.Close(); }

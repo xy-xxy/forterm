@@ -44,7 +44,7 @@ public sealed class Alpha28Tests
         Assert.Null(accounts.EditKind);
         Assert.False(accounts.EditNeedsTenant);
         Assert.Contains("看堡垒机网页的登录页", accounts.EditKindHint);
-        Assert.Equal([BastionKind.WithTenant, BastionKind.WithoutTenant], accounts.KindChoices);
+        Assert.Equal([BastionKind.WithTenant, BastionKind.WithoutTenant, BastionKind.Yab], accounts.KindChoices);
         Fill(accounts);
         accounts.SaveCommand.Execute(null);
         await Pump(() => accounts.HasError);
@@ -126,7 +126,7 @@ public sealed class Alpha28Tests
             Assert.True(kind.IsEffectivelyVisible);
             Assert.Null(kind.SelectedItem);
             Assert.Equal("请选择堡垒机类型", kind.PlaceholderText);
-            Assert.Equal(2, kind.ItemCount);
+            Assert.Equal(3, kind.ItemCount);
             Assert.False(tenant.IsEffectivelyVisible);
             // The kind comes before the address.
             double Top(Control c) => Avalonia.VisualExtensions.TranslatePoint(c, new Avalonia.Point(0, 0), window)!.Value.Y;

@@ -9,16 +9,14 @@ using System.Text.RegularExpressions;
 
 namespace Forterm.Studio.Services.Bastion;
 
-/// <summary>A resource (asset) the portal lists, with the accounts it may be opened with.</summary>
-public sealed record FortAsset(string Id, string Name, string Ip, string TypeId, string TypeName, IReadOnlyList<FortAccount> Accounts);
+/// <summary>A resource (asset) the portal lists, with the accounts it may be opened with and the capabilities offered on its row.</summary>
+public sealed record FortAsset(string Id, string Name, string Ip, string TypeId, string TypeName, IReadOnlyList<FortAccount> Accounts,
+    bool CanSsh = true, bool CanSftp = true, bool CanDesktop = false, bool CanVnc = false);
 
-/// <summary>An account of a resource. <c>$user</c> means: the user names the target's account and password when opening
-/// (for SSH and SFTP the page treats only <c>$user</c> so; any other account may still need a password, see
-/// <see cref="FortPortal.OpenAsync"/>).</summary>
-public sealed record FortAccount(string Id, string Name)
-{
-    public bool AsksForCredentials => Name == "$user";
-}
+/// <summary>An account of a resource. <see cref="AsksForCredentials"/> means: the user names the target's account and password
+/// when opening (for the fort portal's SSH and SFTP only <c>$user</c> is marked so; any other account may still need a password,
+/// see <see cref="FortPortal.OpenAsync"/>).</summary>
+public sealed record FortAccount(string Id, string Name, bool AsksForCredentials = false, int LoginType = 0);
 
 /// <summary>What the user typed for the target host: its account and password (they go to the portal, as the page sends
 /// them, and are not kept).</summary>
@@ -26,19 +24,48 @@ public sealed record FortCredentials(string User, string Password);
 
 public sealed record FortPage(IReadOnlyList<FortAsset> Assets, int Total, int Pages);
 
-/// <summary>What opens a session: the bastion's own SSH service, with the one-time sid as the user name.</summary>
-public sealed record FortTicket(string Sid, string Host, int Port, string Target);
+/// <summary>What opens a session: the bastion's own SSH service, with <see cref="Sid"/> as the login user name and
+/// <see cref="Password"/> (two apostrophes on the fort portal, as its client passes them).</summary>
+public sealed record FortTicket(string Sid, string Host, int Port, string Target, string Password = "''");
 
 /// <summary>What opens a remote desktop: the bastion's remote desktop service (<see cref="Host"/> and its <c>rdp_port</c>),
 /// the one-time sid and the machine's address as the portal gave them, for the vendor's client. <see cref="Protocol"/> is
 /// the page's name of the session's protocol: "rdp", or "vnc" for a VNC session, which the page hands over the same way.</summary>
-public sealed record FortDesktop(string Sid, string Host, int Port, string Target, string Protocol = "rdp")
+public sealed record FortDesktop(string Sid, string Host, int Port, string Target, string Protocol = "rdp", string? Address = null)
 {
-    /// <summary>What the tenantless portal's page opens for it (<c>getSsoClient</c>, <c>window.location.href</c>):
-    /// "isomp://" and the Base64 of "host port mstsc sid protocol target", which the vendor's client (IsompSSO, registered
-    /// for isomp://) takes to start its remote desktop.</summary>
-    public string ClientAddress => "isomp://" + Convert.ToBase64String(Encoding.UTF8.GetBytes(
+    /// <summary>What the portal's page opens for its local client: <see cref="Address"/> when supplied by another vendor's
+    /// portal, else the tenantless fort portal's <c>getSsoClient</c> ("isomp://" and the Base64 of "host port mstsc sid
+    /// protocol target", for IsompSSO).</summary>
+    public string ClientAddress => Address ?? "isomp://" + Convert.ToBase64String(Encoding.UTF8.GetBytes(
         $"{Host} {Port.ToString(System.Globalization.CultureInfo.InvariantCulture)} mstsc {Sid} {Protocol} {Target}"));
+
+    /// <summary>The trial on macOS (alpha.29, user 2026-12-04 "先做试验版"; the vendor has no client there): Windows App
+    /// connects to the bastion's remote desktop service itself, given as the legacy <c>rdp://</c> address Microsoft's Mac
+    /// client takes, with the one-time sid as the user name. That the service takes the sid so is a guess from its SSH
+    /// service, which does (nothing recorded shows how the vendor's client hands it to mstsc). The colons of the values are
+    /// escaped: open(1) refuses the address with plain ones ("Unable to interpret … as a path or URL"), and with %3A Windows
+    /// App 11.4.4 connected to that host and port (tried on 127.0.0.1, 2026-12-04). Null when the host cannot be written
+    /// there plainly (an IPv6 address, or anything but letters, digits, dots and hyphens once IDN-encoded).</summary>
+    public string? WindowsAppAddress
+    {
+        get
+        {
+            string host;
+            try { host = new System.Globalization.IdnMapping().GetAscii(Host); }
+            catch (ArgumentException) { return null; }
+            if (!IsPlainHost(host) || !Regex.IsMatch(Sid, "^[0-9A-Fa-f-]{32,36}$") || Port is < 1 or > 65535) return null;
+            return $"rdp://full%20address=s%3A{host}%3A{Port.ToString(System.Globalization.CultureInfo.InvariantCulture)}&username=s%3A{Sid}";
+        }
+    }
+
+    /// <summary>What <see cref="WindowsAppAddress"/> makes, and nothing else.</summary>
+    public static bool IsWindowsAppAddress(string address)
+    {
+        var match = Regex.Match(address, @"^rdp://full%20address=s%3A([A-Za-z0-9.-]{1,253})%3A([0-9]{1,5})&username=s%3A[0-9A-Fa-f-]{32,36}\z");
+        return match.Success && IsPlainHost(match.Groups[1].Value) && int.Parse(match.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture) is >= 1 and <= 65535;
+    }
+
+    static bool IsPlainHost(string host) => Regex.IsMatch(host, @"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\z");
 }
 
 /// <summary>Something the portal refused or said; the message is ours or the portal's own, never a secret.
@@ -72,7 +99,7 @@ public sealed class FortCertificateException(string fingerprint, string subject,
 /// (<see cref="SignInWithoutTenantAsync"/>). That one signs every call in the headers instead of the address, asks the
 /// portal how the user logs in (<c>login/getUserCode</c>), and sends the target's account encoded and the portal's
 /// <c>vip</c> when opening.</para></summary>
-public sealed class FortPortal : IDisposable
+public sealed class FortPortal : IBastionPortal
 {
     public const string LoginMethod = "34";
     /// <summary>"用户名+密码(默认方式)": user name and password alone.</summary>
@@ -708,7 +735,10 @@ public sealed class FortPortal : IDisposable
         if (pagination.TryGetProperty("list", out var rows) && rows.ValueKind == JsonValueKind.Array)
             foreach (var row in rows.EnumerateArray().Take(500))
             {
-                assets.Add(new FortAsset(Text(row, "fortResourceId"), Short(Text(row, "fortResourceName")), Short(Text(row, "fortResourceIp")), Text(row, "fortResourceTypeId"), Short(Text(row, "fortResourceTypeName")), Accounts(Text(row, "fortAccounts"), tenantless)));
+                string typeId = Text(row, "fortResourceTypeId");
+                bool desktop = tenantless && typeId == WindowsType;
+                assets.Add(new FortAsset(Text(row, "fortResourceId"), Short(Text(row, "fortResourceName")), Short(Text(row, "fortResourceIp")), typeId, Short(Text(row, "fortResourceTypeName")), Accounts(Text(row, "fortAccounts"), tenantless),
+                    CanSsh: !desktop, CanSftp: !desktop, CanDesktop: desktop, CanVnc: tenantless && !desktop));
             }
         int total = int.TryParse(Text(pagination, "recondSum"), out int n) ? n : assets.Count;
         int pages = int.TryParse(Text(pagination, "pageSum"), out int s) ? s : 1;
@@ -720,8 +750,8 @@ public sealed class FortPortal : IDisposable
     /// the old way, every account had an empty id and name, and the portal opened nothing: "协议代理异常", 2026-12-01).
     /// An entry without an id is left out.</summary>
     internal static IReadOnlyList<FortAccount> Accounts(string text, bool tenantless) => tenantless
-        ? text.Split("|;|").Select(a => a.Split("|:|")).Where(a => a.Length >= 2 && a[0].Length > 0).Select(a => new FortAccount(a[0], a[1])).ToList()
-        : text.Split('|', StringSplitOptions.RemoveEmptyEntries).Select(a => a.Split(':', 2)).Where(a => a.Length == 2).Select(a => new FortAccount(a[0], a[1])).ToList();
+        ? text.Split("|;|").Select(a => a.Split("|:|")).Where(a => a.Length >= 2 && a[0].Length > 0).Select(a => new FortAccount(a[0], a[1], a[1] == "$user")).ToList()
+        : text.Split('|', StringSplitOptions.RemoveEmptyEntries).Select(a => a.Split(':', 2)).Where(a => a.Length == 2).Select(a => new FortAccount(a[0], a[1], a[1] == "$user")).ToList();
 
     // ---------- sessions ----------
 
@@ -754,7 +784,8 @@ public sealed class FortPortal : IDisposable
         // The page's getSsoCmdData/getSsoFtpData with what its question returned, or with nothing: then it sends the
         // literal "undefined" for both (func[0] of an empty string), and so does Studio.
         string targetUser = "undefined", pw = "undefined";
-        bool asks = account.AsksForCredentials;
+        bool asksUser = account.AsksForCredentials || account.Name == "$user";
+        bool asks = asksUser;
         if (!asks)
         {
             var noPass = await PostAsync("sso/is_no_pass", Form(("fortIp", fortIp), ("accountId", account.Id)), ct);
@@ -762,14 +793,14 @@ public sealed class FortPortal : IDisposable
         }
         if (asks)
         {
-            var typed = await ask(account, !account.AsksForCredentials, ct);
+            var typed = await ask(account, !asksUser, ct);
             if (typed == null) throw new FortPortalException("没有打开（没有填写目标主机的账号和密码）");
             if (typed.Password.Length == 0) throw new FortPortalException("密码不能为空");
-            targetUser = account.AsksForCredentials ? typed.User : account.Name;
+            targetUser = asksUser ? typed.User : account.Name;
             if (targetUser.Length == 0) throw new FortPortalException("没有填写目标主机的账号");
             if (tenantless)
             {
-                if (!account.AsksForCredentials && targetUser.IndexOf('/') is var slash and >= 0) targetUser = targetUser[..slash] + "\\" + targetUser[(slash + 1)..];
+                if (!asksUser && targetUser.IndexOf('/') is var slash and >= 0) targetUser = targetUser[..slash] + "\\" + targetUser[(slash + 1)..];
                 targetUser = Uri.EscapeDataString(Uri.EscapeDataString(FortCrypto.Encode64(targetUser)));
             }
             else Plain(targetUser, "目标主机的账号");
