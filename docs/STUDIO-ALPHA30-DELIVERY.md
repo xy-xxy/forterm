@@ -9,7 +9,7 @@
   2. 用户在网页「主机运维 → Web运维配置」将 RDP 切换为 `MSTSC` 客户端模式后重新录制，录到了完整的登录、资产分页列表、`Web运维配置` 查询、`loginResource` 会话申请及客户端参数返回。
 - 所有录制均只通过本机脱敏工具 `avalonia/tooling/har-summary.py` 生成结构摘要，并向仓库外临时目录提取状态码 200 的前端静态 `.js` 脚本对照加解密与跳转协议（`ssodb://`），全程未直接读取原始 HAR 中的地址、账号、密码、Cookie 或会话令牌。
 
-上一版是 `docs/STUDIO-ALPHA29-DELIVERY.md`（Mac 上无租户 fort 门户远程桌面的 Windows App 试验版，未单独提交推送；最新已发行版为 GitHub 预发行版 `studio-v0.4.0-alpha.28`）。本版包含 alpha.29 与 alpha.30 的全部内容，本机打包与校验通过后待统一提交推送与发行。
+上一版是 `docs/STUDIO-ALPHA29-DELIVERY.md`（Mac 上无租户 fort 门户远程桌面的 Windows App 试验版，未单独提交推送；此前最新已发行版为 GitHub 预发行版 `studio-v0.4.0-alpha.28`）。本版包含 alpha.29 与 alpha.30 的全部内容。12-05 用户授权“打包并更新版本号，提交、推送、发布”：两版一起提交推送（`7907b8e`），Windows CI（run 47512916563）第一次运行即全部通过，发行为 GitHub 预发行版 `studio-v0.4.0-alpha.30`（https://github.com/xy-xxy/forterm/releases/tag/studio-v0.4.0-alpha.30），附 Windows 安装包、ZIP、Mac 的 DMG 和 `SHA256SUMS.txt`；四个发行资产已从 GitHub 重新下载回来逐个核对过 SHA256。
 
 ## 改了什么
 
@@ -120,7 +120,9 @@
 - **原生 Mac 窗口（打包产物）**：
   - `tooling/native-check.py --app artifacts/studio-0.4.0-alpha.30-osx-arm64 --out ../test-results/studio/native-alpha30` **12 项全部通过**（这项检查验证真实窗口启动、IPC 转交、去重、五并发唤醒与空闲不注入，不打开“堡垒机”标签页）。
 - **敏感信息扫描**：新增源码、测试与交付文档均不含任何真实内网/公网 IP、账号、密码、令牌或私钥。
-- **Windows**：本机未在真实 Windows 上运行；本版尚未推送，Windows CI 与 GitHub 预发行版留待推送后执行并补记。
+- **Windows CI**（run 47512916563，提交 `7907b8e`，alpha.29 与 alpha.30 一起）：
+  - 第一次运行即全部通过（耗时 18m15s）：Studio 测试 797 项通过、45 项跳过、0 项失败（共 842 项；跳过的 45 项均为需要 `/bin/sh`、bash、OpenSSH `sftp-server`、macOS `hdiutil` 或 macOS LaunchServices 的平台测试），源码构建零新增警告，四入口无窗核验、隐藏启动诊断、NSIS 安装/升级/卸载检查以及三种真实窗口检查（`--idle`、`--looks`、`--clear`）全部通过。
+- **GitHub 预发行版校验**：`studio-v0.4.0-alpha.30` 发布后，从 GitHub 重新下载 Windows 安装包、ZIP、Mac DMG 与 `SHA256SUMS.txt` 到临时目录，`shasum -a 256 -c` 逐字节核对全部通过。
 
 ## 产物
 
@@ -140,5 +142,5 @@
 - **云堡垒机目前只适配了远程桌面（RDP）**：当前录制账号下没有 SSH、SFTP、VNC、Telnet、FTP 资产的真实打开录制，按“没有录到的报文不靠猜测启用”的约定，其他协议暂不开放按钮，调用时明确说明目前只录制并适配了远程桌面（RDP）。
 - **未连接真实云堡垒机，也未在真 Windows 上调起 `ssotool`**：本版所有登录、分页搜索、`Web运维配置` 检查与 `ssodb://` 票据生成均只在 `127.0.0.1` 回环测试门户（`yab_portal_fixture.py`）上验证；`ssotool` 在真实 Windows 机器上接收 `ssodb://` 并拉起 `mstsc` 的端到端流程待实机验证。
 - **Mac 上不支持打开这家云堡垒机的远程桌面**：`ssodb://` 内层是传给厂商 Windows 单点登录工具 `ssotool` 的加密专有结构，不在 alpha.29 的 Mac Windows App 试验范围内（Mac 上点击会提示需要 Windows 与 `ssotool`）。
-- **Windows CI 与 GitHub 预发行版尚未运行**：留待提交推送后执行并核对结果。
+- **仅在 Windows CI 虚拟机上验证过，没有在 Windows 10/11 实机上运行过**。
 - alpha.25 至 alpha.29 里列出的其他未做和未验证事项仍在（fort 门户 Mac 远程桌面的 Windows App 试验尚未在真堡垒机验证、root 模式未在真实服务器上用过、Core 目录缓存并发刷新旧问题未改、安装包和 DMG 无正式开发者签名）。

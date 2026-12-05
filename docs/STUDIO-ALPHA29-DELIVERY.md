@@ -9,7 +9,7 @@
   3. 找厂商的 Mac 客户端。
 - 用户说明，网页版堡垒机在 Mac 上本来就打不开 Windows 远程桌面，所以没有厂商的 Mac 客户端可以参考。12-04 用户选了“先做试验版”。
 
-上一版是 `docs/STUDIO-ALPHA28-DELIVERY.md`（已提交推送，发行为 GitHub 预发行版 `studio-v0.4.0-alpha.28`）。本版还没有提交推送。
+上一版是 `docs/STUDIO-ALPHA28-DELIVERY.md`（已提交推送，发行为 GitHub 预发行版 `studio-v0.4.0-alpha.28`）。本版未单独提交或发行，12-05 与 `0.4.0-alpha.30` 一起提交推送（`7907b8e`），Windows CI 通过后随 `studio-v0.4.0-alpha.30` 一并发行。
 
 ## 这是试验
 
@@ -129,7 +129,7 @@
   - `Contents/MacOS` 共 243 个文件：221 个和目录版逐字节一致；另外 22 个都是 Mach-O，去掉两边的签名后，只差 `__LINKEDIT` 段的 `vmsize`；
   - `hdiutil verify` 通过。
 - **新改动扫描**：没有真实地址、令牌或私钥（测试里的 IPv6 是文档专用的 2001:db8::/32）。
-- **Windows**：没有运行。本版没有推送，Windows CI 没跑。
+- **Windows CI**（run 47512916563，提交 `7907b8e`，与 alpha.30 一起）：第一次运行全部通过——Studio 测试 797 项通过、45 项跳过、0 项失败（共 842 项；跳过项均为需要 `/bin/sh`、bash、OpenSSH `sftp-server`、macOS `hdiutil` 或 macOS LaunchServices 的平台测试），入口链、隐藏启动、NSIS 安装/升级/卸载与三种真实窗口检查全部通过。没有在 Windows 10/11 实机上运行过。
 
 ## 产物
 
@@ -139,9 +139,9 @@
 | `release/Forterm-Studio-0.4.0-alpha.29-windows-x64-setup.exe`（38,607,188 字节） | `1259600133432d8e8e95e457aab8b7d31d709b5d97f405e7f048c48c3a3f7386` |
 | `release/Forterm-Studio-0.4.0-alpha.29-macos-arm64.dmg`（50,212,995 字节） | `57c54626afbc551d9470ad9865940e1f418f2c56dcd00d0c4f0731f825c14fc6` |
 
-- Windows 目录版：`avalonia/artifacts/studio-0.4.0-alpha.29-win-x64/`
-- Mac 目录版：`avalonia/artifacts/studio-0.4.0-alpha.29-osx-arm64/`
-- 按保留规则，alpha.28 的包（ZIP、安装包、DMG 和各自的 `.sha256`）和两个目录版在本版验证后已删除。alpha.28 已在 GitHub 发行，那里还能下载。
+- Windows 目录版：`avalonia/artifacts/studio-0.4.0-alpha.29-win-x64/`（已在 alpha.30 校验通过后按保留规则清理）
+- Mac 目录版：`avalonia/artifacts/studio-0.4.0-alpha.29-osx-arm64/`（已在 alpha.30 校验通过后按保留规则清理）
+- 按保留规则，alpha.28 的包和目录版在本版验证后删除；本版的包和目录版在 `0.4.0-alpha.30` 打包校验通过后已删除（本版改动已全部包含在 `studio-v0.4.0-alpha.30` 预发行版中）。
 
 ## 未做 / 未验证
 
