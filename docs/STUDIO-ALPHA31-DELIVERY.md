@@ -7,7 +7,7 @@
   2. 删去「堡垒机类型」下方关于“是否勾选/不用填租户”的三处冗余提示，只保留对应能力说明；
   3. 在「堡垒机账户」窗口点击「取消」时，若当前无已保存账户或从添加入口进入，直接关闭「堡垒机账户」窗口。
 
-上一版是 `docs/STUDIO-ALPHA30-DELIVERY.md`（已提交推送 `7907b8e`，Windows CI 通过，已发行为 GitHub 预发行版 `studio-v0.4.0-alpha.30`）。
+上一版是 `docs/STUDIO-ALPHA30-DELIVERY.md`（已提交推送 `7907b8e`，Windows CI 通过，已发行为 GitHub 预发行版 `studio-v0.4.0-alpha.30`）。12-06 用户要求“更新版本号、提交、推送、发行版”：本版提交推送（`ab16c6f`），Windows CI（run 47622231123）第一次运行即全部通过，发行为 GitHub 预发行版 `studio-v0.4.0-alpha.31`（https://github.com/xy-xxy/forterm/releases/tag/studio-v0.4.0-alpha.31），附 Windows 安装包、ZIP、Mac 的 DMG 和 `SHA256SUMS.txt`；四个发行资产已从 GitHub 重新下载回来逐个核对过 SHA256。
 
 ## 改了什么
 
@@ -95,7 +95,9 @@
 - **原生 Mac 窗口（打包产物）**：
   - `tooling/fixture-venv/bin/python tooling/native-check.py --app artifacts/studio-0.4.0-alpha.31-osx-arm64 --out ../test-results/studio/native-alpha31` **12 项全部通过**（使用独立临时数据目录，不影响用户已打开的 `/Applications/Forterm Studio.app`）。
 - **敏感信息扫描**：新增与修改源码、测试及交付文档均不含任何真实内网/公网 IP、主机名、账号、密码、令牌或私钥。
-- **Windows CI 与 GitHub 预发行版**：待提交推送后运行 Windows CI 并发布预发行版后补记。
+- **Windows CI**（run 47622231123，提交 `ab16c6f`）：
+  - 第一次运行即全部通过（耗时 16m24s）：Studio 测试 801 项通过、45 项跳过、0 项失败（共 846 项；跳过的 45 项均为需要 `/bin/sh`、bash、OpenSSH `sftp-server`、macOS `hdiutil` 或 macOS LaunchServices 的平台测试），源码构建零新增警告，四入口无窗核验、隐藏启动诊断、NSIS 安装/升级/卸载检查以及三种真实窗口检查（`--idle`、`--looks`、`--clear`）全部通过。
+- **GitHub 预发行版校验**：`studio-v0.4.0-alpha.31` 发布后，从 GitHub 重新下载 Windows 安装包、ZIP、Mac DMG 与 `SHA256SUMS.txt` 到临时目录，`shasum -a 256 -c` 逐字节核对全部通过。
 
 ## 产物
 
@@ -111,5 +113,5 @@
 
 ## 未做 / 未验证
 
-- **Windows CI 与 GitHub 预发行版校验**留待本次提交推送后运行补记。
+- **仅在 Windows CI 虚拟机上验证过，没有在 Windows 10/11 实机上运行过**。
 - alpha.30 及更早版本列出的未做与未验证事项仍在：第一份全 `0x00` 空字节录制文件待重录；云安宝（云匣子）当前录制账号下仅有 RDP 资产，暂只开放远程桌面（RDP）且尚未连接真实云堡垒机与真 Windows `ssotool` 实机验证；深信服无租户门户在 Mac 上的 Windows App 远程桌面试验尚未在真堡垒机上试过；仅在 Windows CI 虚拟机上验证过而没有在 Windows 10/11 实机上运行过；root 模式未在真实服务器上用过；Core 目录缓存并发刷新旧问题未改；安装包与 DMG 无正式开发者签名。
