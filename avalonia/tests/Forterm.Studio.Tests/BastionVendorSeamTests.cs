@@ -87,10 +87,10 @@ public sealed class BastionVendorSeamTests
         public void Dispose() => Disposed = true;
     }
 
-    [Fact]
+    [AvaloniaFact]
     public void OldAccountsDefaultToFortAndUnknownVendorsAreRejected()
     {
-        Assert.Equal([BastionKind.WithTenant, BastionKind.WithoutTenant, BastionKind.Yab], BastionKind.All);
+        Assert.Equal([BastionKind.Sangfor, BastionKind.Yab], BastionKind.All);
         Assert.True(BastionVendor.IsKnown(""));
         foreach (string? bad in new[] { null, "unknown", Vendor2, "\n", "fort\0", "\t", new string('a', 65) })
             Assert.False(BastionVendor.IsKnown(bad));
@@ -99,7 +99,7 @@ public sealed class BastionVendorSeamTests
         try
         {
             string path = Path.Combine(dir, "accounts.json");
-            // Older accounts.json written before Vendor existed.
+            // Older accounts.json written before Vendor existed, plus a saved yab account.
             File.WriteAllText(path, """
             [
               {
@@ -115,14 +115,54 @@ public sealed class BastionVendorSeamTests
                 "portalUrl": "https://127.0.0.1:8443/fort/login",
                 "username": "synthetic-user",
                 "tenantName": "synthetic-tenant"
+              },
+              {
+                "id": "acc3",
+                "vendor": "yab",
+                "name": "云安宝账户",
+                "portalUrl": "https://127.0.0.1:9443/",
+                "username": "synthetic-user",
+                "tenantName": ""
               }
             ]
             """);
             var store = new AccountStore(dir);
-            Assert.Equal(2, store.Accounts.Count);
-            Assert.All(store.Accounts, a => Assert.Equal(BastionVendor.Fort, a.Vendor));
-            Assert.Same(BastionKind.WithoutTenant, BastionKind.Of(store.Find("acc1")!));
-            Assert.Same(BastionKind.WithTenant, BastionKind.Of(store.Find("acc2")!));
+            Assert.Equal(3, store.Accounts.Count);
+            Assert.Equal(BastionVendor.Fort, store.Find("acc1")!.Vendor);
+            Assert.Equal(BastionVendor.Fort, store.Find("acc2")!.Vendor);
+            Assert.Equal(BastionVendor.Yab, store.Find("acc3")!.Vendor);
+            Assert.Same(BastionKind.Sangfor, BastionKind.Of(store.Find("acc1")!));
+            Assert.Same(BastionKind.Sangfor, BastionKind.Of(store.Find("acc2")!));
+            Assert.Same(BastionKind.Yab, BastionKind.Of(store.Find("acc3")!));
+
+            using (var h = new StudioHarness())
+            using (var vm = new AccountsViewModel(store, h.Credentials, h.Interaction, startTimer: false))
+            {
+                vm.Selected = vm.Accounts.Single(a => a.Id == "acc1");
+                vm.EditCommand.Execute(null);
+                Assert.Same(BastionKind.Sangfor, vm.EditKind);
+                Assert.True(vm.EditSupportsTenant);
+                Assert.False(vm.EditUseTenant);
+                Assert.False(vm.EditNeedsTenant);
+                vm.CancelEditCommand.Execute(null);
+
+                vm.Selected = vm.Accounts.Single(a => a.Id == "acc2");
+                vm.EditCommand.Execute(null);
+                Assert.Same(BastionKind.Sangfor, vm.EditKind);
+                Assert.True(vm.EditSupportsTenant);
+                Assert.True(vm.EditUseTenant);
+                Assert.True(vm.EditNeedsTenant);
+                Assert.Equal("synthetic-tenant", vm.EditTenant);
+                vm.CancelEditCommand.Execute(null);
+
+                vm.Selected = vm.Accounts.Single(a => a.Id == "acc3");
+                vm.EditCommand.Execute(null);
+                Assert.Same(BastionKind.Yab, vm.EditKind);
+                Assert.False(vm.EditSupportsTenant);
+                Assert.False(vm.EditUseTenant);
+                Assert.False(vm.EditNeedsTenant);
+                vm.CancelEditCommand.Execute(null);
+            }
 
             var valid = store.Find("acc1")!;
             foreach (string? bad in new[] { null, "other-vendor", "v\n1", "v\r1", "v\01", "\x1b" })
@@ -146,7 +186,7 @@ public sealed class BastionVendorSeamTests
                 Assert.Same(Kind2, BastionKind.Of(valid with { Vendor = Vendor2 }));
             }
             Assert.False(BastionVendor.IsKnown(Vendor2));
-            Assert.Equal([BastionKind.WithTenant, BastionKind.WithoutTenant, BastionKind.Yab], BastionKind.All);
+            Assert.Equal([BastionKind.Sangfor, BastionKind.Yab], BastionKind.All);
         }
         finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
     }
@@ -177,8 +217,11 @@ public sealed class BastionVendorSeamTests
 
         // Same portal origin, switched vendor: Choices cleared, CertificatePin kept, Logins kept.
         accounts.EditCommand.Execute(null);
-        Assert.Same(BastionKind.WithTenant, accounts.EditKind);
+        Assert.Same(BastionKind.Sangfor, accounts.EditKind);
+        Assert.True(accounts.EditUseTenant);
         accounts.EditKind = Kind2;
+        Assert.False(accounts.EditUseTenant);
+        Assert.False(accounts.EditNeedsTenant);
         accounts.SaveCommand.Execute(null);
         await Pump(() => !accounts.IsEditing);
 
@@ -195,7 +238,9 @@ public sealed class BastionVendorSeamTests
         Dispatcher.UIThread.RunJobs();
         accounts.EditCommand.Execute(null);
         Assert.Same(Kind2, accounts.EditKind);
-        accounts.EditKind = BastionKind.WithoutTenant;
+        Assert.False(accounts.EditUseTenant);
+        accounts.EditKind = BastionKind.Sangfor;
+        Assert.False(accounts.EditUseTenant);
         accounts.EditUrl = "https://127.0.0.1:9443/fort/login";
         accounts.SaveCommand.Execute(null);
         await Pump(() => !accounts.IsEditing);
@@ -333,6 +378,203 @@ public sealed class BastionVendorSeamTests
         await Pump(() => slowPortal.Disposed && !hub.HasLeaving);
         Assert.Equal(1, slowPortal.Logouts);
         Assert.False(h.Model.NeedsCloseWork);
+    }
+
+    [AvaloniaFact]
+    public async Task ChangingEffectiveTenantWithinSameVendorLogsOutAndRebuildsSession()
+    {
+        using var fortNoTenant = LoopbackFixture.Fort(new Dictionary<string, string> { ["FORT_TENANTLESS"] = "1" });
+        using var fortWithTenant = LoopbackFixture.Fort();
+        using var h = new StudioHarness();
+
+        var account = new BastionAccount
+        {
+            Vendor = BastionVendor.Fort,
+            Name = "同厂商租户切换",
+            PortalUrl = $"https://127.0.0.1:{fortNoTenant.Port}/fort/login",
+            TenantName = "",
+            Username = "synthetic-user",
+            HasPassword = true,
+            HasSeed = true,
+            CertificatePin = fortNoTenant.Fingerprint,
+        };
+        await h.Credentials.SaveAccountSecretAsync(account.Id, "password", "synthetic-password", CancellationToken.None);
+        await h.Credentials.SaveAccountSecretAsync(account.Id, "seed", "JBSWY3DPEHPK3PXP", CancellationToken.None);
+        h.Model.Accounts.Upsert(account);
+        Dispatcher.UIThread.RunJobs();
+
+        var hub = h.Model.Bastions;
+        var item = hub.Items.Single(i => i.Id == account.Id);
+        hub.Selected = item;
+        Assert.False(item.NeedsTenant);
+        Assert.Equal("synthetic-user", item.Detail);
+
+        var session1 = hub.Current!;
+        session1.LoginCommand.Execute(null);
+        await Pump(() => session1.IsLoggedIn && session1.Assets.Count > 0 && !session1.IsBusy);
+        Assert.True(item.IsLoggedIn);
+        Assert.Equal(0, fortNoTenant.Stats().GetProperty("logouts").GetInt32());
+
+        // 1. 无租户 -> 有租户: logs out old tenantless Fort session and rebuilds logged-out session.
+        h.Model.Accounts.Upsert(h.Model.Accounts.Find(account.Id)! with
+        {
+            PortalUrl = $"https://127.0.0.1:{fortWithTenant.Port}/fort/login",
+            TenantName = "synthetic-tenant",
+            CertificatePin = fortWithTenant.Fingerprint,
+        });
+        await Pump(() => fortNoTenant.Stats().GetProperty("logouts").GetInt32() == 1);
+        Assert.False(session1.IsLoggedIn);
+        Assert.False(item.IsLoggedIn);
+        Assert.True(item.NeedsTenant);
+        Assert.Equal("synthetic-user · synthetic-tenant", item.Detail);
+        Assert.Equal("synthetic-tenant", item.Tenant);
+        var session2 = hub.Current!;
+        Assert.NotSame(session1, session2);
+        Assert.True(session2.IsLoggedOut);
+
+        // Log into the tenant Fort portal; renaming (or surrounding whitespace on same tenant) does NOT log out.
+        session2.LoginCommand.Execute(null);
+        await Pump(() => session2.IsLoggedIn && session2.Assets.Count > 0 && !session2.IsBusy);
+        Assert.True(item.IsLoggedIn);
+        h.Model.Accounts.Upsert(h.Model.Accounts.Find(account.Id)! with { Name = "仅改名不登出", TenantName = "  synthetic-tenant  " });
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal("仅改名不登出", item.Name);
+        Assert.Same(session2, hub.Current);
+        Assert.True(session2.IsLoggedIn);
+        Assert.Equal(0, fortWithTenant.Stats().GetProperty("logouts").GetInt32());
+
+        // 2. 有租户 -> 另一租户名: logs out and rebuilds logged-out session.
+        h.Model.Accounts.Upsert(h.Model.Accounts.Find(account.Id)! with { TenantName = "another-tenant" });
+        await Pump(() => fortWithTenant.Stats().GetProperty("logouts").GetInt32() == 1);
+        Assert.False(session2.IsLoggedIn);
+        Assert.False(item.IsLoggedIn);
+        Assert.Equal("synthetic-user · another-tenant", item.Detail);
+        var session3 = hub.Current!;
+        Assert.NotSame(session2, session3);
+        Assert.True(session3.IsLoggedOut);
+
+        // 3. 有租户 -> 无租户 with slow background logout: verifies HasLeaving while logout is in-flight.
+        var logoutEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logoutGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slowFortPortal = new FakePortal
+        {
+            Assets = [new FortAsset("f-1", "fort-node", "127.0.0.1", "linux", "Linux", [new FortAccount("a1", "root")])],
+            OnLogout = async _ => { logoutEntered.TrySetResult(); await logoutGate.Task; },
+        };
+        var freshFortPortal = new FakePortal();
+        var slowStore = new AccountStore(null);
+        var slowAcc = new BastionAccount
+        {
+            Vendor = BastionVendor.Fort,
+            Name = "慢登出深信服",
+            PortalUrl = "https://127.0.0.1:19443/fort/login",
+            TenantName = "tenant-a",
+            Username = "synthetic-user",
+            HasPassword = true,
+        };
+        await h.Credentials.SaveAccountSecretAsync(slowAcc.Id, "password", "synthetic-password", CancellationToken.None);
+        slowStore.Upsert(slowAcc);
+        using var customHub = new BastionHubViewModel(slowStore, h.Credentials, h.Interaction, (_, _, t) => Task.FromResult(t),
+            (acc, _, _) => acc.TenantName.Length > 0 ? slowFortPortal : freshFortPortal);
+        customHub.Current!.LoginCommand.Execute(null);
+        await Pump(() => customHub.Current!.IsLoggedIn && !customHub.Current.IsBusy);
+        Assert.Equal("tenant-a", slowFortPortal.LastTenant);
+
+        slowStore.Upsert(slowAcc with { TenantName = "" });
+        await Pump(() => logoutEntered.Task.IsCompleted);
+        Assert.True(customHub.HasLeaving);
+        Assert.False(customHub.HasLogins);
+        Assert.True(customHub.Current!.IsLoggedOut);
+        Assert.Equal("无（登录页没有租户一栏）", customHub.Selected!.Tenant);
+
+        logoutGate.TrySetResult();
+        await Pump(() => slowFortPortal.Disposed && !customHub.HasLeaving);
+        Assert.Equal(1, slowFortPortal.Logouts);
+    }
+
+    [AvaloniaFact]
+    public async Task DirtyTenantOnTenantlessVendorIsHiddenNeverSentAtLoginAndClearedOnSave()
+    {
+        var fakePortal = new FakePortal
+        {
+            Assets = [new FortAsset("y-1", "yab-node", "127.0.0.1", "windows", "RDP", [new FortAccount("a1", "AutoAdmin")], CanSsh: false, CanSftp: false, CanDesktop: true)],
+        };
+        using var h = new StudioHarness();
+        string accountsPath = Path.Combine(h.Data, "accounts.json");
+        File.WriteAllText(accountsPath, """
+        [
+          {
+            "id": "dirty1",
+            "vendor": "yab",
+            "name": "脏租户云安宝",
+            "portalUrl": "https://127.0.0.1:18443/",
+            "username": "synthetic-user",
+            "tenantName": "dirty-tenant",
+            "hasPassword": true
+          }
+        ]
+        """);
+        var store = new AccountStore(h.Data);
+        var loaded = Assert.Single(store.Accounts);
+        Assert.Equal("dirty-tenant", loaded.TenantName);
+        Assert.Equal("", BastionKind.EffectiveTenant(loaded));
+        await h.Credentials.SaveAccountSecretAsync("dirty1", "password", "synthetic-password", CancellationToken.None);
+
+        // 1. AccountsWindow details card never shows the dirty tenant, and Edit starts with empty EditTenant (even if switched to Sangfor).
+        using var accountsVm = new AccountsViewModel(store, h.Credentials, h.Interaction, startTimer: false);
+        Assert.Equal("", accountsVm.SelectedTenant);
+        Assert.False(accountsVm.SelectedHasTenant);
+        var accountsWindow = new AccountsWindow { DataContext = accountsVm, Width = 860, Height = 620 };
+        accountsWindow.Show();
+        void SettleAccounts() { for (int i = 0; i < 3; i++) { accountsWindow.UpdateLayout(); Dispatcher.UIThread.RunJobs(); } }
+        try
+        {
+            SettleAccounts();
+            var detailKind = accountsWindow.GetVisualDescendants().OfType<TextBlock>().Single(t => AutomationProperties.GetName(t) == "堡垒机类型（账户）");
+            Assert.Equal(BastionKind.Yab.Label, detailKind.Text);
+            Assert.DoesNotContain(accountsWindow.GetVisualDescendants().OfType<TextBlock>(),
+                t => (t.Text == "租户" || t.Text == "dirty-tenant") && t.IsEffectivelyVisible);
+        }
+        finally { accountsWindow.Close(); }
+
+        // 2. BastionHubView left list Detail and pre-login card never show the dirty tenant; LoginAsync sends tenant == "".
+        using var mainVm = new MainWindowViewModel(h.Interaction, h.KnownHosts, h.Store, h.Credentials, accounts: store);
+        var mainWindow = new MainWindow { Width = 1280, Height = 760, DataContext = mainVm };
+        mainWindow.Show();
+        void SettleMain() { for (int i = 0; i < 3; i++) { mainWindow.UpdateLayout(); Dispatcher.UIThread.RunJobs(); } }
+        try
+        {
+            mainVm.Home.ShowBastions();
+            SettleMain();
+            var hubItem = Assert.Single(mainVm.Bastions.Items);
+            Assert.Equal("synthetic-user", hubItem.Detail);
+            Assert.False(hubItem.NeedsTenant);
+            Assert.Equal("无", hubItem.Tenant);
+            Assert.DoesNotContain(mainWindow.GetVisualDescendants().OfType<TextBlock>(),
+                t => t.IsEffectivelyVisible && (t.Text == "租户" || (t.Text?.Contains("dirty-tenant", StringComparison.Ordinal) ?? false)));
+
+            using var assets = new BastionAssetsViewModel(loaded, store, h.Credentials, h.Interaction,
+                (_, _, title) => Task.FromResult(title), (_, _, _) => fakePortal);
+            assets.LoginCommand.Execute(null);
+            await Pump(() => assets.IsLoggedIn && !assets.IsBusy);
+            Assert.Equal(1, fakePortal.Logins);
+            Assert.Equal("", fakePortal.LastTenant);
+        }
+        finally { mainWindow.Close(); }
+
+        // 3. Editing does not leak "dirty-tenant" if switched to Sangfor, and saving clears TenantName on disk to "".
+        accountsVm.EditCommand.Execute(null);
+        Assert.Same(BastionKind.Yab, accountsVm.EditKind);
+        Assert.Equal("", accountsVm.EditTenant);
+        accountsVm.EditKind = BastionKind.Sangfor;
+        accountsVm.EditUseTenant = true;
+        Assert.Equal("", accountsVm.EditTenant);
+        accountsVm.EditKind = BastionKind.Yab;
+        accountsVm.SaveCommand.Execute(null);
+        await Pump(() => !accountsVm.IsEditing);
+
+        Assert.Equal("", store.Find("dirty1")!.TenantName);
+        Assert.Equal("", Assert.Single(new AccountStore(h.Data).Accounts).TenantName);
     }
 
     [AvaloniaFact]

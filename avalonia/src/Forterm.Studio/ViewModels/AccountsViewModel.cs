@@ -28,10 +28,10 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
     BastionAccount? selected;
     byte[]? seed;
     int loadVersion;
-    bool reveal, editing;
+    bool reveal, editing, closeOnCancel;
     string code = "", remaining = "", error = "", editName = "", editUrl = "", editUser = "", editPassword = "", editSeed = "", editNote = "", editPeriod = "30", editTenant = "";
     double progress;
-    bool clearPassword, clearSeed;
+    bool clearPassword, clearSeed, editUseTenant;
     Choice editAlgorithm = Algorithms[0], editDigits = DigitChoices[0];
     BastionKind? editKind;
     string? editingId;
@@ -51,7 +51,15 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
         store.Changed += Reload;
         AddCommand = new RelayCommand(() => BeginEdit(null));
         EditCommand = new RelayCommand(() => { if (selected != null) BeginEdit(selected); });
-        CancelEditCommand = new RelayCommand(() => { IsEditing = false; ClearEditSecrets(); });
+        CancelEditCommand = new RelayCommand(() =>
+        {
+            bool shouldClose = closeOnCancel || Accounts.Count == 0;
+            closeOnCancel = false;
+            IsEditing = false;
+            Error = "";
+            ClearEditSecrets();
+            if (shouldClose) CloseRequested?.Invoke();
+        });
         SaveCommand = new AsyncCommand(SaveAsync, e => Error = WorkspaceViewModel.Short(e.Message));
         DeleteCommand = new AsyncCommand(DeleteAsync, e => Error = WorkspaceViewModel.Short(e.Message));
         CopyUserCommand = new AsyncCommand(() => ui.CopyTextAsync(selected?.Username ?? ""));
@@ -73,6 +81,8 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
         }
     }
 
+    public event Action? CloseRequested;
+
     public ObservableCollection<BastionAccount> Accounts { get; } = new();
     public BastionAccount? Selected
     {
@@ -80,9 +90,10 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
         set
         {
             if (!Set(ref selected, value)) return;
+            closeOnCancel = false;
             Forget();
             Reveal = false;
-            Raise(nameof(HasSelection)); Raise(nameof(ShowDetails)); Raise(nameof(SelectedKind));
+            Raise(nameof(HasSelection)); Raise(nameof(ShowDetails)); Raise(nameof(SelectedKind)); Raise(nameof(SelectedTenant)); Raise(nameof(SelectedHasTenant));
             _ = LoadSeedAsync(value);
         }
     }
@@ -102,13 +113,44 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
     public string EditName { get => editName; set => Set(ref editName, value); }
     public string EditUrl { get => editUrl; set => Set(ref editUrl, value); }
     public string EditTenant { get => editTenant; set => Set(ref editTenant, value); }
-    /// <summary>The bastion's kind; a new account has none until the user chooses (null from the list is none).</summary>
-    public BastionKind? EditKind { get => editKind; set { if (Set(ref editKind, value)) { Raise(nameof(EditNeedsTenant)); Raise(nameof(EditKindHint)); } } }
+    /// <summary>The bastion's vendor kind; a new account has none until the user chooses (null from the list is none).</summary>
+    public BastionKind? EditKind
+    {
+        get => editKind;
+        set
+        {
+            if (!Set(ref editKind, value)) return;
+            if (value?.SupportsTenant != true && editUseTenant)
+            {
+                editUseTenant = false;
+                Raise(nameof(EditUseTenant));
+            }
+            Raise(nameof(EditSupportsTenant));
+            Raise(nameof(EditNeedsTenant));
+            Raise(nameof(EditKindHint));
+        }
+    }
     public BastionKind[] KindChoices => BastionKind.All;
-    /// <summary>The tenant is asked only for the kind that has one.</summary>
-    public bool EditNeedsTenant => editKind?.NeedsTenant == true;
-    public string EditKindHint => editKind?.Hint ?? "看堡垒机网页的登录页：有“租户名称”一栏的选“需要租户”，没有的选“不需要租户”。";
+    /// <summary>Shown as the "租户" checkbox beside the vendor dropdown when the chosen vendor supports tenants.</summary>
+    public bool EditSupportsTenant => editKind?.SupportsTenant == true;
+    /// <summary>Whether the "租户" checkbox is checked (for a vendor that supports tenants).</summary>
+    public bool EditUseTenant
+    {
+        get => editUseTenant;
+        set
+        {
+            bool next = value && editKind?.SupportsTenant == true;
+            if (!Set(ref editUseTenant, next)) { if (value != next) Raise(); return; }
+            Raise(nameof(EditNeedsTenant));
+            Raise(nameof(EditKindHint));
+        }
+    }
+    /// <summary>The tenant input is shown only when the chosen vendor supports tenants and "租户" is checked.</summary>
+    public bool EditNeedsTenant => editKind?.SupportsTenant == true && editUseTenant;
+    public string EditKindHint => editKind == null ? "选择堡垒机厂商" : editKind.HintFor(EditUseTenant);
     public string SelectedKind => selected == null ? "" : BastionKind.Of(selected).Label;
+    public string SelectedTenant => selected == null ? "" : BastionKind.EffectiveTenant(selected);
+    public bool SelectedHasTenant => SelectedTenant.Length > 0;
     public string EditUser { get => editUser; set => Set(ref editUser, value); }
     public string EditPassword { get => editPassword; set => Set(ref editPassword, value); }
     public string EditSeed { get => editSeed; set => Set(ref editSeed, value); }
@@ -148,8 +190,10 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
         Accounts.Clear();
         foreach (var a in store.Accounts.OrderBy(a => a.Name, StringComparer.CurrentCulture)) Accounts.Add(a);
         var again = keep == null ? null : Accounts.FirstOrDefault(a => a.Id == keep);
+        bool keepCloseOnCancel = closeOnCancel && again?.Id == keep;
         selected = null;
         Selected = again ?? Accounts.FirstOrDefault();
+        closeOnCancel = keepCloseOnCancel;
         Raise(nameof(IsEmpty));
     }
 
@@ -198,13 +242,22 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
         ui.ClearClipboardLater(password, TimeSpan.FromSeconds(30));
     }
 
+    public void StartAdd()
+    {
+        BeginEdit(null);
+        closeOnCancel = true;
+    }
+
     void BeginEdit(BastionAccount? account)
     {
+        closeOnCancel = false;
         editingId = account?.Id;
         EditName = account?.Name ?? "";
         EditUrl = account?.PortalUrl ?? "";
-        EditTenant = account?.TenantName ?? "";
         EditKind = account == null ? null : BastionKind.Of(account);
+        string effectiveTenant = account == null ? "" : BastionKind.EffectiveTenant(account);
+        EditTenant = effectiveTenant;
+        EditUseTenant = effectiveTenant.Length > 0;
         EditUser = account?.Username ?? "";
         EditNote = account?.Note ?? "";
         EditAlgorithm = Algorithms.FirstOrDefault(c => c.Value == account?.Algorithm) ?? Algorithms[0];
@@ -228,7 +281,7 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
     {
         Error = "";
         if (EditKind is not { } kind) { Error = "请选择堡垒机类型"; return; }
-        if (kind.NeedsTenant && EditTenant.Trim().Length == 0) { Error = "请填写租户名称（堡垒机登录页上的“租户名称”）"; return; }
+        if (EditNeedsTenant && EditTenant.Trim().Length == 0) { Error = "请填写租户名称（堡垒机登录页上的“租户名称”）"; return; }
         var existing = editingId == null ? null : store.Find(editingId);
         if (!int.TryParse(EditPeriod, NumberStyles.None, CultureInfo.InvariantCulture, out int period)) { Error = "周期必须是 5–300 的整数秒"; return; }
         var parameters = new TotpParameters(EditAlgorithm.Value, int.Parse(EditDigits.Value, CultureInfo.InvariantCulture), period);
@@ -246,8 +299,8 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
                 Vendor = kind.Vendor,
                 Name = EditName.Trim(),
                 PortalUrl = EditUrl.Trim(),
-                // The kind without a tenant: whatever was typed before switching is not kept.
-                TenantName = kind.NeedsTenant ? EditTenant.Trim() : "",
+                // Unchecked "租户" or a vendor without tenants: whatever was typed before is not kept.
+                TenantName = EditNeedsTenant ? EditTenant.Trim() : "",
                 // Another portal (or vendor): what was chosen for the old machines goes; the certificate was the old address's.
                 Choices = existing != null && (!SamePortal(existing.PortalUrl, EditUrl.Trim()) || existing.Vendor != kind.Vendor) ? new Dictionary<string, string>() : existing?.Choices ?? new Dictionary<string, string>(),
                 CertificatePin = existing != null && !SamePortal(existing.PortalUrl, EditUrl.Trim()) ? "" : existing?.CertificatePin ?? "",
@@ -273,6 +326,7 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
                 account = account with { Logins = latest.Logins, Choices = samePortal ? latest.Choices : new Dictionary<string, string>(), CertificatePin = sameUrl ? latest.CertificatePin : "" };
             }
             store.Upsert(account);
+            closeOnCancel = false;
             IsEditing = false;
             ClearEditSecrets();
             Selected = Accounts.FirstOrDefault(a => a.Id == account.Id);

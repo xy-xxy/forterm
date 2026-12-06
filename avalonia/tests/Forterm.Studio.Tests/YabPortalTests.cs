@@ -187,11 +187,16 @@ public sealed class YabPortalTests
         accounts.EditName = "合成云堡垒机";
         accounts.EditUrl = "https://127.0.0.1:18443/";
         accounts.EditUser = User;
-        accounts.EditKind = BastionKind.WithTenant;
+        accounts.EditKind = BastionKind.Sangfor;
+        accounts.EditUseTenant = true;
         accounts.EditTenant = "ignored-tenant";
         accounts.EditKind = BastionKind.Yab;
+        Assert.False(accounts.EditSupportsTenant);
+        Assert.False(accounts.EditUseTenant);
         Assert.False(accounts.EditNeedsTenant);
+        Assert.Equal("支持列出和搜索资产，远程桌面（RDP）交给单点登录工具（ssotool，Windows；请先在网页「Web运维配置」将 RDP 设为 MSTSC）。", BastionKind.Yab.Hint);
         Assert.Equal(BastionKind.Yab.Hint, accounts.EditKindHint);
+        Assert.Equal("云安宝（云匣子）", BastionKind.Yab.Label);
         accounts.SaveCommand.Execute(null);
         await Pump(() => !accounts.IsEditing);
 

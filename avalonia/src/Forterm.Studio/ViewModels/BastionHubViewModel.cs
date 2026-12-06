@@ -23,14 +23,14 @@ public sealed class BastionAccountItem : ObservableObject
     }
     public string Id => account.Id;
     public string Name => account.Name;
-    /// <summary>User name and tenant, as the login page asks for them.</summary>
-    public string Detail => account.Username + (account.TenantName.Length > 0 ? " · " + account.TenantName : "");
+    /// <summary>User name and effective tenant, as the login page asks for them.</summary>
+    public string Detail => BastionKind.EffectiveTenant(account) is { Length: > 0 } tenant ? account.Username + " · " + tenant : account.Username;
     public string Portal => Uri.TryCreate(account.PortalUrl, UriKind.Absolute, out var uri) ? uri.Authority : account.PortalUrl;
-    /// <summary>The tenant, or that there is none: then the portal whose login page has none is spoken.</summary>
-    public string Tenant => account.TenantName.Trim().Length > 0 ? account.TenantName : account.Vendor == BastionVendor.Fort ? "无（登录页没有租户一栏）" : "无";
+    /// <summary>The effective tenant, or that there is none: then the portal whose login page has none is spoken.</summary>
+    public string Tenant => BastionKind.EffectiveTenant(account) is { Length: > 0 } tenant ? tenant : account.Vendor == BastionVendor.Fort ? "无（登录页没有租户一栏）" : "无";
     /// <summary>The kind of bastion (<see cref="BastionKind"/>), as chosen in the account.</summary>
     public string Kind => BastionKind.Of(account).Label;
-    public bool NeedsTenant => BastionKind.Of(account).NeedsTenant;
+    public bool NeedsTenant => BastionKind.EffectiveTenant(account).Length > 0;
     /// <summary>Logging in needs an https address and a user name; the tenant only where the login page has one.</summary>
     public bool CanLogIn => account.Username.Length > 0 && account.PortalUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
     public BastionAssetsViewModel? Session { get => session; internal set { if (Set(ref session, value)) Raise(nameof(IsLoggedIn)); } }
@@ -133,9 +133,10 @@ public sealed class BastionHubViewModel : ObservableObject, IDisposable
             {
                 if (item.Account != accounts[i])
                 {
-                    bool vendorChanged = item.Account.Vendor != accounts[i].Vendor;
+                    bool sessionChanged = item.Account.Vendor != accounts[i].Vendor
+                        || BastionKind.EffectiveTenant(item.Account) != BastionKind.EffectiveTenant(accounts[i]);
                     item.Account = accounts[i];
-                    if (vendorChanged && item.Session is { } oldSession)
+                    if (sessionChanged && item.Session is { } oldSession)
                     {
                         Leave(oldSession);
                         item.Session = ReferenceEquals(selected, item) ? Create(item) : null;

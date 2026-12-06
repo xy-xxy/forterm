@@ -33,18 +33,26 @@ public sealed record BastionAccount
     public IReadOnlyDictionary<string, string> Choices { get; init; } = new Dictionary<string, string>();
 }
 
-/// <summary>The kind of bastion an account logs into, chosen when it is added or edited (user 2026-12-02: "添加堡垒机账号的时候
-/// 让用户选择堡垒机类型"). Both are the same vendor's fort portal in two versions; which one is spoken has always followed from
-/// the tenant (<see cref="BastionAccount.TenantName"/>: with one, the version whose login page asks for it; without, the
-/// other), so nothing new is stored and older accounts and backups stay as they are.</summary>
-public sealed record BastionKind(bool NeedsTenant, string Label, string Hint, string Vendor = Services.Bastion.BastionVendor.Fort)
+/// <summary>The bastion vendor an account logs into, chosen when it is added or edited. Sangfor's fort portal speaks two
+/// versions depending on whether a tenant is set (<see cref="BastionAccount.TenantName"/>), while other vendors (such as
+/// <see cref="Yab"/>) do not ask for a tenant; nothing new is stored and older accounts and backups stay as they are.</summary>
+public sealed record BastionKind(bool SupportsTenant, string Label, string Hint, string Vendor = Services.Bastion.BastionVendor.Fort, string? TenantHint = null)
 {
-    public static readonly BastionKind WithTenant = new(true, "需要租户（登录页有“租户名称”一栏）", "填写登录页上的租户名称。能打开 SSH 和 SFTP。");
-    public static readonly BastionKind WithoutTenant = new(false, "不需要租户（登录页没有租户一栏）", "不用填租户。能打开 SSH、SFTP，Windows 机器的远程桌面和其他机器的 VNC。");
-    public static readonly BastionKind Yab = new(false, "云堡垒机（单点登录工具 ssotool，无租户）", "不用填租户。支持列出和搜索资产，远程桌面（RDP）交给单点登录工具（ssotool，Windows；请先在网页「Web运维配置」将 RDP 设为 MSTSC）。", Services.Bastion.BastionVendor.Yab);
+    public static readonly BastionKind Sangfor = new(
+        true,
+        "深信服（Sangfor）",
+        "能打开 SSH、SFTP，Windows 机器的远程桌面和其他机器的 VNC。",
+        Services.Bastion.BastionVendor.Fort,
+        "能打开 SSH 和 SFTP。");
+    public static readonly BastionKind Yab = new(
+        false,
+        "云安宝（云匣子）",
+        "支持列出和搜索资产，远程桌面（RDP）交给单点登录工具（ssotool，Windows；请先在网页「Web运维配置」将 RDP 设为 MSTSC）。",
+        Services.Bastion.BastionVendor.Yab);
     public static BastionKind[] All => Services.Bastion.BastionVendor.Kinds;
-    public static BastionKind Of(BastionAccount account) => Services.Bastion.BastionVendor.FindKind(account) ?? (account.TenantName.Trim().Length > 0 ? WithTenant : WithoutTenant);
-    /// <summary>What a list shows.</summary>
+    public static BastionKind Of(BastionAccount account) => Services.Bastion.BastionVendor.FindKind(account) ?? Sangfor;
+    public static string EffectiveTenant(BastionAccount account) => Of(account).SupportsTenant ? account.TenantName.Trim() : "";
+    public string HintFor(bool useTenant) => SupportsTenant && useTenant && !string.IsNullOrEmpty(TenantHint) ? TenantHint : Hint;
     public override string ToString() => Label;
 }
 

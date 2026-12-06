@@ -65,8 +65,8 @@
                 <Button Grid.Column="2" Classes="flat" Command="{Binding OpenPortalCommand}" ToolTip.Tip="在浏览器打开" AutomationProperties.Name="打开门户"><c:StrokeIcon Data="{StaticResource Icon.Globe}" Width="13" Height="13"/></Button>
                 <TextBlock Grid.Row="1" Classes="label" Text="类型" Margin="0,6,0,0"/>
                 <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding SelectedKind}" VerticalAlignment="Center" Margin="0,6,0,0" TextTrimming="CharacterEllipsis" AutomationProperties.Name="堡垒机类型（账户）"/>
-                <TextBlock Grid.Row="2" Classes="label" Text="租户" Margin="0,6,0,0" IsVisible="{Binding Selected.TenantName, Converter={x:Static StringConverters.IsNotNullOrEmpty}, FallbackValue=False}"/>
-                <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding Selected.TenantName, FallbackValue=''}" VerticalAlignment="Center" Margin="0,6,0,0" IsVisible="{Binding Selected.TenantName, Converter={x:Static StringConverters.IsNotNullOrEmpty}, FallbackValue=False}"/>
+                <TextBlock Grid.Row="2" Classes="label" Text="租户" Margin="0,6,0,0" IsVisible="{Binding SelectedHasTenant}"/>
+                <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding SelectedTenant}" VerticalAlignment="Center" Margin="0,6,0,0" IsVisible="{Binding SelectedHasTenant}"/>
                 <TextBlock Grid.Row="3" Classes="label" Text="用户名" Margin="0,6,0,0"/>
                 <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding Selected.Username, FallbackValue=''}" VerticalAlignment="Center" Margin="0,6,0,0"/>
                 <Button Grid.Row="3" Grid.Column="2" Classes="flat" Command="{Binding CopyUserCommand}" ToolTip.Tip="复制用户名" Margin="0,6,0,0"><c:StrokeIcon Data="{StaticResource Icon.Copy}" Width="13" Height="13"/></Button>
@@ -104,7 +104,10 @@
               <TextBox Grid.Column="1" Text="{Binding EditName}" AutomationProperties.Name="账户名称"/>
               <TextBlock Grid.Row="1" Classes="label" Text="堡垒机类型" Margin="0,8,0,0" VerticalAlignment="Top" Padding="0,6,0,0"/>
               <StackPanel Grid.Row="1" Grid.Column="1" Margin="0,8,0,0" Spacing="4">
-                <ComboBox ItemsSource="{Binding KindChoices}" SelectedItem="{Binding EditKind}" PlaceholderText="请选择堡垒机类型" PlaceholderForeground="{DynamicResource St.TextDim}" HorizontalAlignment="Stretch" AutomationProperties.Name="堡垒机类型"/>
+                <Grid ColumnDefinitions="*,Auto">
+                  <ComboBox Grid.Column="0" ItemsSource="{Binding KindChoices}" SelectedItem="{Binding EditKind}" PlaceholderText="请选择堡垒机类型" PlaceholderForeground="{DynamicResource St.TextDim}" HorizontalAlignment="Stretch" AutomationProperties.Name="堡垒机类型"/>
+                  <CheckBox Grid.Column="1" Content="租户" IsChecked="{Binding EditUseTenant}" IsVisible="{Binding EditSupportsTenant}" Margin="12,0,0,0" VerticalAlignment="Center" FontSize="12.5" AutomationProperties.Name="租户复选框"/>
+                </Grid>
                 <TextBlock Text="{Binding EditKindHint}" Classes="dim" FontSize="11.5" TextWrapping="Wrap"/>
               </StackPanel>
               <TextBlock Grid.Row="2" Classes="label" Text="门户地址" Margin="0,8,0,0"/>

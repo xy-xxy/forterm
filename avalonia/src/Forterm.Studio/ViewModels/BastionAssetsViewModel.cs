@@ -281,7 +281,7 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
                 StillOpen();
                 portal?.Dispose();
                 portal = connect(account, uri, pin);
-                try { await portal.LoginAsync(account.TenantName.Trim(), account.Username, password, Code, lifetime.Token); break; }
+                try { await portal.LoginAsync(BastionKind.EffectiveTenant(account), account.Username, password, Code, lifetime.Token); break; }
                 catch (FortCertificateException e) when (attempt == 0)
                 {
                     bool trusted = await TrustAsync(e, portalUrl);

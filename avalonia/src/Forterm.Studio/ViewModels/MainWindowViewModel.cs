@@ -38,7 +38,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         AccountsViewModel Manage() => new(Accounts, credentials, interaction, logIn: ShowBastion);
         Home.AccountsCommand = new RelayCommand(() => interaction.ShowAccounts(Manage()));
         Bastions.ManageCommand = Home.AccountsCommand;
-        Bastions.AddCommand = new RelayCommand(() => { var accounts = Manage(); interaction.ShowAccounts(accounts); accounts.AddCommand.Execute(null); });
+        Bastions.AddCommand = new RelayCommand(() => { var accounts = Manage(); accounts.StartAdd(); interaction.ShowAccounts(accounts); });
         Home.Bastions = Bastions;
         Home.UseLiveInfo(id => Workspaces.Where(w => w.ProfileId == id && w.IsConnected).Select(w => w.Monitor?.Summary).FirstOrDefault(s => s != null));
         selected = Home;

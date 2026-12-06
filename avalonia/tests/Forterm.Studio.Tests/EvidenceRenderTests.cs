@@ -66,7 +66,8 @@ public sealed class EvidenceRenderTests
         accounts.AddCommand.Execute(null);
         accounts.EditName = "示例堡垒机";
         accounts.EditUrl = "https://bastion.example";
-        accounts.EditKind = BastionKind.WithTenant;
+        accounts.EditKind = BastionKind.Sangfor;
+        accounts.EditUseTenant = true;
         accounts.EditTenant = "示例租户";
         accounts.EditUser = "ops";
         accounts.EditPassword = "synthetic";

@@ -31,17 +31,17 @@ public static class BastionVendor
         get
         {
             lock (Gate) return Entries.Count == 0
-                ? [Library.BastionKind.WithTenant, Library.BastionKind.WithoutTenant, Library.BastionKind.Yab]
-                : [Library.BastionKind.WithTenant, Library.BastionKind.WithoutTenant, Library.BastionKind.Yab, .. Entries.Select(e => e.Kind)];
+                ? [Library.BastionKind.Sangfor, Library.BastionKind.Yab]
+                : [Library.BastionKind.Sangfor, Library.BastionKind.Yab, .. Entries.Select(e => e.Kind)];
         }
     }
 
     public static Library.BastionKind? FindKind(Library.BastionAccount account)
     {
-        bool hasTenant = account.TenantName.Trim().Length > 0;
-        if (account.Vendor == Fort) return hasTenant ? Library.BastionKind.WithTenant : Library.BastionKind.WithoutTenant;
+        if (account.Vendor == Fort) return Library.BastionKind.Sangfor;
         if (account.Vendor == Yab) return Library.BastionKind.Yab;
-        lock (Gate) return Entries.FirstOrDefault(e => e.Vendor == account.Vendor && e.Kind.NeedsTenant == hasTenant)?.Kind
+        bool hasTenant = account.TenantName.Trim().Length > 0;
+        lock (Gate) return Entries.FirstOrDefault(e => e.Vendor == account.Vendor && e.Kind.SupportsTenant == hasTenant)?.Kind
             ?? Entries.FirstOrDefault(e => e.Vendor == account.Vendor)?.Kind;
     }
 
