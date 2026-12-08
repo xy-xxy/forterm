@@ -561,4 +561,94 @@ public sealed class Alpha28Tests
             finally { w3.Close(); }
         }
     }
+
+    /// <summary>Portal addresses entered without a scheme (bare host, IPv6 bracketed host, or IP:port/path with query URLs)
+    /// are normalized with <c>https://</c>, preserving pins and choices when editing the same portal, while malformed or
+    /// non-http(s) addresses (<c>ftp://</c>, <c>file:/</c>, <c>https:/</c>, <c>http:host</c>, <c>javascript:</c>,
+    /// <c>//host</c>, <c>user@host</c>, <c>https:///path</c>) are rejected both in UI save and in <see cref="AccountStore.Validate"/>.</summary>
+    [AvaloniaFact]
+    public async Task BarePortalAddressDefaultsToHttpsWhileInvalidSchemesAreRejected()
+    {
+        using var h = new StudioHarness();
+        var store = new AccountStore(h.Data);
+        using var accounts = Accounts(h, store);
+
+        accounts.AddCommand.Execute(null);
+        accounts.EditKind = BastionKind.Sangfor;
+        accounts.EditName = "裸地址堡垒机";
+        accounts.EditUrl = "  192.0.2.10:8443/fort/login  ";
+        accounts.EditUser = "synthetic-user";
+        accounts.SaveCommand.Execute(null);
+        await Pump(() => !accounts.IsEditing);
+
+        var created = Assert.Single(store.Accounts);
+        Assert.Equal("https://192.0.2.10:8443/fort/login", created.PortalUrl);
+
+        // Editing to bare host:port/path with a nested https:// query parameter keeps CertificatePin and Choices.
+        string pin = new('c', 64);
+        store.Upsert(created with
+        {
+            CertificatePin = pin,
+            Choices = new Dictionary<string, string> { ["res-1"] = "account:root" },
+        });
+        Dispatcher.UIThread.RunJobs();
+        accounts.Selected = Assert.Single(accounts.Accounts);
+        accounts.EditCommand.Execute(null);
+        accounts.EditUrl = "192.0.2.10:8443/fort/login?service=https://sso.example";
+        accounts.SaveCommand.Execute(null);
+        await Pump(() => !accounts.IsEditing);
+
+        var updated = Assert.Single(store.Accounts);
+        Assert.Equal("https://192.0.2.10:8443/fort/login?service=https://sso.example", updated.PortalUrl);
+        Assert.Equal(pin, updated.CertificatePin);
+        Assert.Equal("account:root", updated.Choices["res-1"]);
+
+        // Bare IPv6 [::1]:8443 normalizes cleanly to https://[::1]:8443.
+        accounts.AddCommand.Execute(null);
+        accounts.EditKind = BastionKind.Sangfor;
+        accounts.EditName = "IPv6堡垒机";
+        accounts.EditUrl = "[::1]:8443";
+        accounts.EditUser = "synthetic-user";
+        accounts.SaveCommand.Execute(null);
+        await Pump(() => !accounts.IsEditing);
+        Assert.Equal("https://[::1]:8443", store.Accounts.Single(a => a.Name == "IPv6堡垒机").PortalUrl);
+
+        // Malformed schemes, single-slash schemes, protocol-relative URLs, and UserInfo URLs are all rejected, never rewritten into valid https://.
+        string[] rejectedUrls =
+        [
+            "ftp://192.0.2.10:8443/fort/login",
+            "file:/etc/passwd",
+            "ftp:/192.0.2.10",
+            "https:/192.0.2.10",
+            "http:bastion.example",
+            "https:///fort/login",
+            "javascript:1",
+            "//bastion.example",
+            "user@bastion.example",
+            "foo:",
+        ];
+        accounts.Selected = accounts.Accounts.Single(a => a.Id == created.Id);
+        foreach (string bad in rejectedUrls)
+        {
+            accounts.EditCommand.Execute(null);
+            accounts.EditUrl = bad;
+            accounts.SaveCommand.Execute(null);
+            await Pump(() => accounts.HasError);
+            Assert.Contains("http(s)", accounts.Error);
+            Assert.True(accounts.IsEditing);
+            accounts.CancelEditCommand.Execute(null);
+            Assert.Throws<InvalidDataException>(() => AccountStore.Validate(created with { PortalUrl = bad }));
+        }
+        Assert.Equal("https://192.0.2.10:8443/fort/login?service=https://sso.example", store.Find(created.Id)!.PortalUrl);
+
+        // Empty URL remains empty (allowed for TOTP-only entries).
+        accounts.AddCommand.Execute(null);
+        accounts.EditKind = BastionKind.Sangfor;
+        accounts.EditName = "仅令牌账户";
+        accounts.EditUrl = "   ";
+        accounts.EditUser = "synthetic-user";
+        accounts.SaveCommand.Execute(null);
+        await Pump(() => !accounts.IsEditing);
+        Assert.Equal("", store.Accounts.Single(a => a.Name == "仅令牌账户").PortalUrl);
+    }
 }

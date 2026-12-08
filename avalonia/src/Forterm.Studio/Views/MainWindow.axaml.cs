@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -56,8 +57,176 @@ public sealed partial class MainWindow : Window
     /// <summary>Ended from the lock screen: nothing is asked.</summary>
     bool quitting;
 
+    /// <summary>The last non-minimised state so restoring a minimised window keeps Maximized when it had been maximised.</summary>
+    WindowState stateBeforeMinimize = WindowState.Normal;
+
     /// <summary>Set while the window confirms or performs its close; launches are routed elsewhere.</summary>
     public bool IsClosing { get; private set; }
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == WindowStateProperty && change.GetNewValue<WindowState>() is (WindowState.Normal or WindowState.Maximized) and var activeState)
+            stateBeforeMinimize = activeState;
+    }
+
+    /// <summary>Brings an existing main window back into view for a secondary launch or controller wake-up: restores from
+    /// minimised (keeping maximised when it was maximised before), rescues an off-screen normal window back onto the primary
+    /// screen, raises the window and any visible owned dialog, and never moves intra-process keyboard focus.</summary>
+    public void Wake()
+    {
+        bool wasMinimized = WindowState == WindowState.Minimized;
+        WindowState restoreState = stateBeforeMinimize == WindowState.Maximized ? WindowState.Maximized : WindowState.Normal;
+        if (!IsVisible) Show();
+        nint hwnd = OperatingSystem.IsWindows() && TryGetPlatformHandle()?.Handle is { } h ? h : 0;
+        if (OperatingSystem.IsWindows() && hwnd != 0 && IsIconic(hwnd))
+        {
+            wasMinimized = true;
+            _ = ShowWindow(hwnd, SwRestore);
+        }
+        if (WindowState == WindowState.Minimized || (wasMinimized && restoreState == WindowState.Maximized && WindowState != WindowState.Maximized))
+            WindowState = restoreState;
+
+        if (WindowState == WindowState.Normal && Screens is { All.Count: > 0 } screens)
+        {
+            var areas = screens.All.Select(s => s.WorkingArea).Where(a => a.Width >= 200 && a.Height >= 200).ToList();
+            var primary = screens.Primary ?? screens.All[0];
+            if (areas.Count > 0 && primary.WorkingArea is { Width: >= 200, Height: >= 200 } primaryArea)
+                EnsureOnScreen(areas, primaryArea, primary.Scaling, DesktopScaling);
+        }
+
+        Activate();
+        if (OperatingSystem.IsWindows() && hwnd != 0)
+            RaiseWin32Window(this, hwnd);
+
+        Window? topOwned = RestoreVisibleOwnedWindows(this);
+        if (topOwned != null)
+        {
+            topOwned.Activate();
+            if (OperatingSystem.IsWindows() && topOwned.TryGetPlatformHandle()?.Handle is { } oh && oh != 0)
+                RaiseWin32Window(topOwned, oh);
+        }
+    }
+
+    /// <summary>Checks whether the draggable title-bar band of a normal-state window still overlaps any working area by at
+    /// least 80 x 24 physical pixels (clamped to smaller windows); only when completely outside every working area does it
+    /// clamp dimensions via <see cref="FitTo"/> and center the window on <paramref name="primaryArea"/>.</summary>
+    internal bool EnsureOnScreen(IReadOnlyList<PixelRect> workingAreas, PixelRect primaryArea, double primaryScaling, double? windowScaling = null)
+    {
+        if (primaryArea.Width < 200 || primaryArea.Height < 200) return false;
+        bool anyValid = false;
+        foreach (var a in workingAreas)
+            if (a.Width >= 200 && a.Height >= 200) { anyValid = true; break; }
+        if (!anyValid) return false;
+
+        double scale = primaryScaling > 0 ? primaryScaling : 1.0;
+        double currentScale = windowScaling is > 0 ? windowScaling.Value : scale;
+        double dipWidth = !double.IsNaN(Width) && Width > 0 ? Width : Bounds.Width > 0 ? Bounds.Width : 1440;
+        double dipHeight = !double.IsNaN(Height) && Height > 0 ? Height : Bounds.Height > 0 ? Bounds.Height : 860;
+        int pixelWidth = Math.Max(1, (int)Math.Round(dipWidth * currentScale));
+        int pixelHeight = Math.Max(1, (int)Math.Round(dipHeight * currentScale));
+        int titleHeight = Math.Min(48, pixelHeight);
+        int minVisibleWidth = Math.Min(80, pixelWidth);
+        int minVisibleHeight = Math.Min(24, titleHeight);
+
+        long titleLeft = Position.X;
+        long titleTop = Position.Y;
+        long titleRight = titleLeft + pixelWidth;
+        long titleBottom = titleTop + titleHeight;
+
+        foreach (var area in workingAreas)
+        {
+            if (area.Width < 200 || area.Height < 200) continue;
+            long overlapWidth = Math.Min(titleRight, (long)area.X + area.Width) - Math.Max(titleLeft, area.X);
+            long overlapHeight = Math.Min(titleBottom, (long)area.Y + area.Height) - Math.Max(titleTop, area.Y);
+            if (overlapWidth >= minVisibleWidth && overlapHeight >= minVisibleHeight)
+                return false;
+        }
+
+        FitTo(primaryArea, scale);
+        double fittedDipWidth = !double.IsNaN(Width) && Width > 0 ? Width : dipWidth;
+        double fittedDipHeight = !double.IsNaN(Height) && Height > 0 ? Height : dipHeight;
+        int fittedPixelWidth = Math.Max(1, (int)Math.Round(fittedDipWidth * scale));
+        int fittedPixelHeight = Math.Max(1, (int)Math.Round(fittedDipHeight * scale));
+        int centeredX = primaryArea.X + Math.Max(0, (primaryArea.Width - fittedPixelWidth) / 2);
+        int centeredY = primaryArea.Y + Math.Max(0, (primaryArea.Height - fittedPixelHeight) / 2);
+        Position = new PixelPoint(centeredX, centeredY);
+        return true;
+    }
+
+    static Window? RestoreVisibleOwnedWindows(Window owner, int depth = 0)
+    {
+        if (depth >= 8) return null;
+        Window? top = null;
+        foreach (var child in owner.OwnedWindows)
+        {
+            if (!child.IsVisible) continue;
+            if (OperatingSystem.IsWindows() && child.TryGetPlatformHandle()?.Handle is { } oh && oh != 0 && IsIconic(oh))
+                _ = ShowWindow(oh, SwRestore);
+            if (child.WindowState == WindowState.Minimized)
+                child.WindowState = WindowState.Normal;
+            top = RestoreVisibleOwnedWindows(child, depth + 1) ?? child;
+        }
+        return top;
+    }
+
+    static bool OwnsHandle(Window owner, nint handle, int depth = 0)
+    {
+        if (handle == 0 || depth >= 8) return false;
+        foreach (var child in owner.OwnedWindows)
+        {
+            if (child.IsVisible && child.TryGetPlatformHandle()?.Handle == handle) return true;
+            if (OwnsHandle(child, handle, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    static void RaiseWin32Window(Window window, nint hwnd)
+    {
+        _ = BringWindowToTop(hwnd);
+        _ = SetForegroundWindow(hwnd);
+        nint foreground = GetForegroundWindow();
+        if (!window.Topmost && foreground != hwnd && !OwnsHandle(window, foreground))
+        {
+            _ = SetWindowPos(hwnd, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
+            _ = SetWindowPos(hwnd, HwndNoTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpShowWindow);
+            _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    const int SwRestore = 9;
+    static readonly nint HwndTopmost = -1, HwndNoTopmost = -2;
+    const uint SwpNoSize = 0x0001, SwpNoMove = 0x0002, SwpNoActivate = 0x0010, SwpShowWindow = 0x0040;
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool IsIconic(nint hWnd);
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool ShowWindow(nint hWnd, int nCmdShow);
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool BringWindowToTop(nint hWnd);
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool SetForegroundWindow(nint hWnd);
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    [DllImport("user32.dll")]
+    static extern nint GetForegroundWindow();
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool SetWindowPos(nint hWnd, nint hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
     public Task<WorkspaceViewModel?> AcceptLaunchAsync(LaunchPlan plan) => ViewModel.AcceptLaunchAsync(plan);
 
@@ -160,7 +329,7 @@ public sealed partial class MainWindow : Window
         AppLock.Changed += Locked;
         Closed += (_, _) => AppLock.Changed -= Locked;
         Opened += (_, _) => { if (AppLock.IsLocked) Locked(); };
-        Closed += (_, _) => (DataContext as IDisposable)?.Dispose();
+        Closed += (_, _) => { IsClosing = true; (DataContext as IDisposable)?.Dispose(); };
         bool closeConfirmed = false;
         Closing += async (_, e) =>
         {

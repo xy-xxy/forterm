@@ -27,7 +27,7 @@ def end_all():
             for child in subprocess.run(['pgrep', '-P', str(q.pid)], capture_output=True, text=True).stdout.split(): subprocess.run(['kill', '-TERM', child])
 def too_long(): print('FAILED: took too long', flush=True); end_all(); os._exit(3)
 watchdog = threading.Timer(420, too_long); watchdog.daemon = True; watchdog.start()
-env = dict(os.environ, FORTERM_STUDIO_DATA=str(data))
+env = dict(os.environ, FORTERM_STUDIO_DATA=str(data), FORTERM_NO_ERROR_BOX='1')
 class Fixture:
     def __init__(self):
         self.process = subprocess.Popen([sys.executable, str(root / 'tooling/ssh_fixture.py')], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=dict(os.environ, FIXTURE_POSIX='1'))
@@ -89,6 +89,8 @@ public static class Native {
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr w);
   [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr w);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr w);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr w, int cmd);
 }
 "@
 [void][Native]::SetProcessDPIAware()
@@ -122,6 +124,8 @@ try:
     check('later entries hand over and end with 0', until(lambda: all(q.poll() is not None for q in two), 30) and all(q.returncode == 0 for q in two), [q.returncode for q in two])
     time.sleep(5); shot('files')
     s = ask('stats'); check('the same launch twice is one session', s['sftp'] == 2 and s['shells'] == 1 and s['connections'] == 2 and s['auth'] == 2 and len(programs()) == 1, f"sftp {s['sftp']} shells {s['shells']} connections {s['connections']} logins {s['auth']}")
+    bare = subprocess.Popen([exe('Forterm')], env=env); started.append(bare)
+    check('a second Forterm without arguments hands over and ends with 0', until(lambda: bare.poll() is not None, 30) and bare.returncode == 0 and len(programs()) == 1, f"exit {bare.returncode} programs {len(programs())}")
     many = [subprocess.Popen([exe('xshell'), '-newtab', f'批量 {i + 1}', '-url', f.url], env=env) for i, f in enumerate(others)]; started.extend(many)
     check('five different ones at once are all taken', until(lambda: all(q.poll() is not None for q in many), 40) and all(q.returncode == 0 for q in many), [q.returncode for q in many])
     check('and open five sessions', until(lambda: all(f.ask('stats')['shells'] == 1 for f in others), 60), [f.ask('stats')['shells'] for f in others]); time.sleep(3); shot('many')
@@ -134,6 +138,19 @@ try:
         try: w, area = [[int(v) for v in part.split()] for part in answer.split('|')]; inside = w[0] >= area[0] - 9 and w[1] >= area[1] - 9 and w[2] <= area[2] + 9 and w[3] <= area[3] + 9
         except Exception: inside = False
         check('the whole window is on the screen', inside, answer)
+        answer = ui("[void][Native]::ShowWindow($process.MainWindowHandle, 6); Start-Sleep -Milliseconds 500; \"$([Native]::IsIconic($process.MainWindowHandle))\"")
+        check('the window can be minimised', answer == 'True', answer)
+        wake1 = subprocess.Popen([exe('Forterm')], env=env); started.append(wake1)
+        woke1 = until(lambda: wake1.poll() is not None, 30) and wake1.returncode == 0 and until(lambda: ui("\"$([Native]::IsIconic($process.MainWindowHandle))\"") == 'False', 10)
+        check('a bare launch restores a minimised window', woke1 and len(programs()) == 1, f"exit {wake1.returncode} programs {len(programs())}")
+        answer = ui("[void][Native]::ShowWindow($process.MainWindowHandle, 3); Start-Sleep -Milliseconds 400; [void][Native]::ShowWindow($process.MainWindowHandle, 6); Start-Sleep -Milliseconds 500; \"$([Native]::IsIconic($process.MainWindowHandle))\"")
+        check('a maximised window can be minimised', answer == 'True', answer)
+        wake2 = subprocess.Popen([exe('Forterm')], env=env); started.append(wake2)
+        woke2 = (until(lambda: wake2.poll() is not None, 30) and wake2.returncode == 0
+                 and until(lambda: ui("\"$([Native]::IsIconic($process.MainWindowHandle)) $([Native]::IsZoomed($process.MainWindowHandle))\"") == 'False True', 10))
+        check('a bare launch restores a maximised-then-minimised window back to maximised', woke2 and len(programs()) == 1, f"exit {wake2.returncode} programs {len(programs())}")
+        answer = ui("[void][Native]::ShowWindow($process.MainWindowHandle, 9); Start-Sleep -Milliseconds 500; \"$([Native]::IsIconic($process.MainWindowHandle)) $([Native]::IsZoomed($process.MainWindowHandle))\"")
+        check('restored back to normal window size for mouse checks', answer == 'False False', answer)
         before = [len(f.typed()) for f in servers]
         answer = ui("ClickOn (Find $main '系统配置'); (Windows | ForEach-Object { $_.Current.Name }) -join '|'"); shot('settings')
         check('the mouse opens the settings', '系统配置' in answer.split('|'), answer)

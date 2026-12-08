@@ -131,7 +131,12 @@ public sealed class AccountStore
         if (a.CertificatePin.Length > 0 && (a.CertificatePin.Length != 64 || !a.CertificatePin.All(char.IsAsciiHexDigit))) throw new InvalidDataException("证书指纹无效");
         if (a.PortalUrl.Length > 0)
         {
-            if (a.PortalUrl.Length > 2048 || !Uri.TryCreate(a.PortalUrl, UriKind.Absolute, out var uri) || uri.Scheme is not ("https" or "http") || uri.UserInfo.Length > 0)
+            if (a.PortalUrl.Length > 2048
+                || !(a.PortalUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || a.PortalUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                || !Uri.TryCreate(a.PortalUrl, UriKind.Absolute, out var uri)
+                || uri.Scheme is not ("https" or "http")
+                || uri.Host.Length == 0
+                || uri.UserInfo.Length > 0)
                 throw new InvalidDataException("门户地址必须是不含账号密码的 http(s) 地址");
         }
         try { a.Parameters.Validate(); } catch (IOException e) { throw new InvalidDataException(e.Message); }

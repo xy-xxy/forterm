@@ -584,4 +584,122 @@ public sealed class BastionAssetsTests
         }
         finally { window.Close(); }
     }
+
+    /// <summary>Machines without <c>$user</c> (preset accounts only, with <c>is_no_pass: true</c>) offer kept target logins
+    /// whose user matches a preset account (directly or after <see cref="FortPortal.PageFill"/>), open SSH/SFTP without
+    /// prompting, remember the choice only for that machine (never <c>"*"</c>), keep <c>$user</c> machines unchanged, and
+    /// fall back to prompting without sending the stored password if the login's user is changed in the background.</summary>
+    [AvaloniaFact]
+    public async Task PresetOnlyAssetUsesMatchingKeptLoginAndFallsBackOnMismatch()
+    {
+        using var fort = LoopbackFixture.Fort(new Dictionary<string, string>
+        {
+            ["FORT_TENANTLESS"] = "1",
+            ["FORT_MIXED_OS"] = "1",
+            ["FORT_FAIL"] = "no-pass",
+            ["FORT_LOGIN_METHOD"] = "null",
+            ["FORT_SID"] = Sid,
+        });
+        using var h = new StudioHarness(new ScriptedInteraction(["synthetic-target"]));
+        var opened = new List<(FortTicket Ticket, bool Files)>();
+        var account = (await Account(h, fort, pin: fort.Fingerprint)) with { TenantName = "", HasSeed = false };
+        h.Model.Accounts.Upsert(account);
+        using var assets = Direct(h, account, opened);
+        await LogIn(assets);
+        void Sync() { Dispatcher.UIThread.RunJobs(); assets.Update(h.Model.Accounts.Find(account.Id)!); }
+
+        var logins = assets.Logins;
+        async Task AddLogin(string name, string user, string password)
+        {
+            logins.AddCommand.Execute(null);
+            logins.EditName = name;
+            logins.EditUser = user;
+            logins.EditPassword = password;
+            logins.SaveCommand.Execute(null);
+            await Pump(() => !logins.IsEditing);
+        }
+
+        await AddLogin("Root凭据", "root", "synthetic-target");
+        await AddLogin("域管凭据", @"corp\admin", "synthetic-target");
+        await AddLogin("无关凭据", "ubuntu", "synthetic-target");
+        Sync();
+
+        var savedLogins = h.Model.Accounts.Find(account.Id)!.Logins;
+        var rootLogin = savedLogins.Single(l => l.Name == "Root凭据");
+        var domLogin = savedLogins.Single(l => l.Name == "域管凭据");
+        var otherLogin = savedLogins.Single(l => l.Name == "无关凭据");
+
+        // Machine WITH $user keeps 100% existing dropdown structure (all kept logins bound to $user + ask).
+        var kylinRow = assets.Assets.Single(r => r.Name == "synthetic-kylin-01");
+        Assert.Equal(
+            ["account:root", "account:corp/admin", "login:" + rootLogin.Id, "login:" + domLogin.Id, "login:" + otherLogin.Id, "ask"],
+            kylinRow.Choices.Select(c => c.Key));
+
+        // Machine WITHOUT $user (acc_only: root, corp/admin) offers only matching kept logins, defaulting to account:root.
+        var presetRow = assets.Assets.Single(r => r.Name == "acc_only");
+        Assert.Equal(
+            ["account:root", "account:corp/admin", "login:" + rootLogin.Id, "login:" + domLogin.Id],
+            presetRow.Choices.Select(c => c.Key));
+        Assert.Equal("account:root", presetRow.Choice!.Key);
+
+        // Choosing Root凭据 opens SSH without prompting and remembers only acc_only (never "*").
+        presetRow.Choice = presetRow.Choices.Single(c => c.Key == "login:" + rootLogin.Id);
+        Sync();
+        var remembered = h.Model.Accounts.Find(account.Id)!.Choices;
+        Assert.Equal("login:" + rootLogin.Id, remembered[presetRow.Asset.Id]);
+        Assert.False(remembered.ContainsKey("*"));
+        Assert.Equal("account:root", kylinRow.Choice!.Key);
+
+        presetRow.SshCommand.Execute(null);
+        await Pump(() => opened.Count == 1 && !assets.IsBusy);
+        Assert.Empty(h.Interaction.Challenges);
+        Assert.Contains("已打开 acc_only（SSH）", assets.Status);
+
+        // Choosing 域管凭据 (corp\admin matching corp/admin via PageFill) opens SFTP without prompting.
+        presetRow.Choice = presetRow.Choices.Single(c => c.Key == "login:" + domLogin.Id);
+        Sync();
+        presetRow.SftpCommand.Execute(null);
+        await Pump(() => opened.Count == 2 && !assets.IsBusy);
+        Assert.Empty(h.Interaction.Challenges);
+        Assert.Contains("已打开 acc_only（SFTP）", assets.Status);
+
+        // Preset-only Windows machine (Administrator, corp/admin; no $user) also offers 域管凭据 and opens RDP without prompting.
+        var winPresetRow = assets.Assets.Single(r => r.Name == "synthetic-win2016-01");
+        Assert.Equal(
+            ["account:Administrator", "account:corp/admin", "login:" + domLogin.Id],
+            winPresetRow.Choices.Select(c => c.Key));
+        winPresetRow.Choice = winPresetRow.Choices.Single(c => c.Key == "login:" + domLogin.Id);
+        Sync();
+        h.Interaction.DesktopByWindowsApp = false;
+        h.Interaction.DesktopMissing = null;
+        winPresetRow.DesktopCommand.Execute(null);
+        await Pump(() => h.Interaction.DesktopsStarted.Count == 1 && !assets.IsBusy);
+        Assert.Empty(h.Interaction.Challenges);
+        Assert.Equal("已交给堡垒机客户端打开 synthetic-win2016-01 的远程桌面", assets.Status);
+        Assert.Equal(["root", @"corp\admin", @"corp\admin"], fort.Stats().GetProperty("credentials").EnumerateArray().Select(c => c.GetString()));
+
+        // Background username change: while row still holds login:<rootLogin.Id>, its user in store becomes mismatched.
+        presetRow.Choice = presetRow.Choices.Single(c => c.Key == "login:" + rootLogin.Id);
+        await h.Credentials.SaveAccountSecretAsync(rootLogin.Id, BastionLogin.SecretKind, "wrong-secret-never-sent", CancellationToken.None);
+        var current = h.Model.Accounts.Find(account.Id)!;
+        h.Model.Accounts.Upsert(current with
+        {
+            Logins = current.Logins.Select(l => l.Id == rootLogin.Id ? l with { User = "other-admin" } : l).ToList(),
+        });
+
+        presetRow.SshCommand.Execute(null);
+        await Pump(() => opened.Count == 3 && !assets.IsBusy);
+        var challenge = Assert.Single(h.Interaction.Challenges);
+        Assert.Contains("用户名与账号 root 不一致", challenge.Instruction);
+        Assert.Equal(["密码"], challenge.Questions.Select(q => q.Text));
+
+        // Deleting a kept login cleans up its remembered per-machine choice.
+        presetRow.Choice = presetRow.Choices.Single(c => c.Key == "login:" + domLogin.Id);
+        Sync();
+        logins.DeleteCommand.Execute(domLogin);
+        await Pump(() => h.Model.Accounts.Find(account.Id)!.Logins.All(l => l.Id != domLogin.Id));
+        Sync();
+        Assert.DoesNotContain(h.Model.Accounts.Find(account.Id)!.Choices.Values, v => v == "login:" + domLogin.Id);
+        Assert.Equal("account:root", presetRow.Choice!.Key);
+    }
 }

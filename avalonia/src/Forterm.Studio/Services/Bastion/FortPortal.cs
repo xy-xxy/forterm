@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Security;
@@ -110,16 +111,20 @@ public sealed class FortPortal : IBastionPortal
     /// <summary>The portal's type of Windows machines, whose protocols are RDP and FTP and whose client is "rdp" (recorded
     /// 2026-12-01).</summary>
     public const string WindowsType = "1000000000024";
+    static readonly HashSet<string> WindowsTypes = new(
+        ["1000000000005", WindowsType, "1000000000025", "1000000000026", "1000000000027", "1000000000028", "1000000000048", "1000000000049", "1000000000050", "1000000000075"],
+        StringComparer.Ordinal);
     const string RdpProtocol = "1000000000008", RdpClient = "1000000000007";
     /// <summary>VNC: the protocol, and the page's "vnc" client (<c>IsVnc</c>; as recorded 2026-12-02).</summary>
     const string VncProtocol = "1000000000007", VncClient = "1000000000023";
 
     readonly HttpClient http;
     readonly Uri context;
+    readonly string origin, refererBase;
     readonly string? pinned;
     readonly TimeProvider time;
     readonly SemaphoreSlim gate = new(1, 1);
-    string accessToken = "null", actionToken = "";
+    string accessToken = "null", actionToken = "", refererPath = "login";
     bool signedIn;
     /// <summary>The portal whose login page has no tenant (recorded 2026-11-30): set when such a login starts.</summary>
     bool tenantless;
@@ -134,9 +139,13 @@ public sealed class FortPortal : IBastionPortal
     /// <param name="portal">The address of the portal as the user gave it (any page of it).</param>
     /// <param name="pinnedFingerprint">SHA-256 of the certificate the user trusted, hex; null: none yet.</param>
     public FortPortal(Uri portal, string? pinnedFingerprint, TimeProvider? time = null)
+        : this(portal, pinnedFingerprint, time, null) { }
+
+    internal FortPortal(Uri portal, string? pinnedFingerprint, TimeProvider? time, Func<SocketsHttpConnectionContext, CancellationToken, ValueTask<Stream>>? connect)
     {
         if (portal.Scheme != Uri.UriSchemeHttps) throw new FortPortalException("堡垒机网页地址必须是 https://");
         context = new UriBuilder(portal.Scheme, portal.Host, portal.Port, "/fort/").Uri;
+        (origin, refererBase) = HeaderEndpoints(portal);
         pinned = pinnedFingerprint?.Trim().ToLowerInvariant();
         this.time = time ?? TimeProvider.System;
         var handler = new SocketsHttpHandler
@@ -146,11 +155,28 @@ public sealed class FortPortal : IBastionPortal
             AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.All,
             ConnectTimeout = TimeSpan.FromSeconds(15),
+            ConnectCallback = connect,
             SslOptions = new SslClientAuthenticationOptions { RemoteCertificateValidationCallback = Check },
         };
         http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
         http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("Forterm-Studio", StudioPaths.Version.Replace(' ', '-')));
+        http.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9");
     }
+
+    internal static (string Origin, string RefererBase) HeaderEndpoints(Uri portal)
+    {
+        var asciiContext = new UriBuilder(portal.Scheme, portal.IdnHost, portal.Port, "/fort/").Uri;
+        return (asciiContext.GetLeftPart(UriPartial.Authority), asciiContext.AbsoluteUri);
+    }
+
+    internal string OriginHeader => origin;
+    internal string RefererBase => refererBase;
+    internal string CurrentReferer => refererBase + refererPath;
+
+    /// <summary>Whether a resource row is a Windows desktop resource on the Sangfor fort catalog (by <c>fortResourceTypeCode</c>
+    /// or any of the 10 Windows resource type IDs under <c>1000000000005</c>).</summary>
+    internal static bool IsWindowsResource(string typeId, string typeCode = "") =>
+        string.Equals(typeCode, "Windows", StringComparison.OrdinalIgnoreCase) || WindowsTypes.Contains(typeId);
 
     /// <summary>The bastion's host as the portal's pages use it for sessions (window.location.hostname).</summary>
     public string Host => context.Host;
@@ -206,6 +232,9 @@ public sealed class FortPortal : IBastionPortal
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, Call(path, signed && !tenantless)) { Content = new StringContent(body, Encoding.UTF8) };
         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/x-www-form-urlencoded") { CharSet = "UTF-8" };
+        request.Headers.TryAddWithoutValidation("Accept", "text/plain, */*; q=0.01");
+        request.Headers.TryAddWithoutValidation("Origin", origin);
+        request.Headers.TryAddWithoutValidation("Referer", CurrentReferer);
         request.Headers.Add("X-Requested-With", "XMLHttpRequest");
         if (signed || !tenantless) request.Headers.TryAddWithoutValidation("access_token", accessToken);
         if (signed && tenantless)
@@ -225,9 +254,10 @@ public sealed class FortPortal : IBastionPortal
     async Task<JsonElement> PostAsync(string path, string body, CancellationToken ct, bool signed = true, string? action = null)
     {
         string text = await PostForTextAsync(path, body, ct, signed, action);
+        string trimmed = text.TrimStart('\uFEFF');
         try
         {
-            using var document = JsonDocument.Parse(text.Length == 0 ? "{}" : text, new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip, MaxDepth = 32 });
+            using var document = JsonDocument.Parse(string.IsNullOrWhiteSpace(trimmed) ? "{}" : trimmed, new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip, MaxDepth = 32 });
             var root = document.RootElement.Clone();
             Remember(root);
             return root;
@@ -242,6 +272,8 @@ public sealed class FortPortal : IBastionPortal
     async Task<string> GetPageAsync(string path, CancellationToken ct, bool signed = false)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, Call(path, signed));
+        request.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+        if (path != "login") request.Headers.TryAddWithoutValidation("Referer", CurrentReferer);
         using var response = await SendAsync(request, ct);
         if ((int)response.StatusCode is >= 300 and < 400) throw new FortPortalException("堡垒机要求重新登录（会话已过期或被注销）", signedOut: true);
         if (!response.IsSuccessStatusCode) throw new FortPortalException($"堡垒机网页返回 {(int)response.StatusCode}（{path.Split('?')[0]}）", status: (int)response.StatusCode);
@@ -399,12 +431,23 @@ public sealed class FortPortal : IBastionPortal
         Regex.Match(page, @"id=[""']r[""'][^>]{0,400}value=[""'](\d{1,10})[""']|value=[""'](\d{1,10})[""'][^>]{0,400}id=[""']r[""']") is { Success: true } m ? (m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value) : "";
 
     /// <summary>The page's <c>setsctime()</c>: the time, its random number and where it is. The tenant portal's page encodes
-    /// its address as plain base64, the tenantless one's with its encode64 (the recorded lengths say so).</summary>
+    /// its address as plain base64, the tenantless one's with its encode64 (the recorded lengths say so). Its <c>$.ajax</c>
+    /// uses <c>dataType: "text"</c> and may receive an empty body.</summary>
     async Task AbcAsync(string r, CancellationToken ct)
     {
-        string ms = time.GetUtcNow().ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string ms = time.GetUtcNow().ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture);
         string where = tenantless ? FortCrypto.Encode64(context.ToString()) : Convert.ToBase64String(Encoding.UTF8.GetBytes(context.ToString()));
-        await PostAsync("login/abc", Form(("abc", ms.Substring(2, 8)), ("r", r), ("haref", where)), ct, signed: false);
+        string text = await PostForTextAsync("login/abc", Form(("abc", ms.Substring(2, 8)), ("r", r), ("haref", where)), ct, signed: false);
+        string trimmed = text.TrimStart('\uFEFF').Trim();
+        if (trimmed.StartsWith('{'))
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(trimmed, new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip, MaxDepth = 32 });
+                Remember(document.RootElement);
+            }
+            catch (JsonException) { }
+        }
     }
 
     async Task SignInAsync(string tenant, string user, string password, Func<CancellationToken, Task<string?>> code, CancellationToken ct)
@@ -415,6 +458,7 @@ public sealed class FortPortal : IBastionPortal
         Plain(user, "用户名");
         Plain(tenant, "租户名称");
         tenantless = false;
+        refererPath = "login";
         string page = await GetPageAsync("login", ct);
         string r = PageRandom(page);
         // What the page sends when it opens (login/abc is not signed).
@@ -486,7 +530,9 @@ public sealed class FortPortal : IBastionPortal
     async Task EnterAsync(CancellationToken ct)
     {
         await GetPageAsync("", ct);
+        refererPath = "";
         string sso = await GetPageAsync("operation/sso/sso?checkInit=1", ct, signed: true);
+        refererPath = "operation/sso/sso";
         fortIp = Regex.Match(sso, @"fort_ip\s*=\s*[""']([0-9A-Za-z.:\[\]_-]{1,255})[""']") is { Success: true } ip ? ip.Groups[1].Value : Host;
         var port = await PostAsync("sso/get_sshd_port", "", ct);
         sshPort = int.TryParse(Text(port, "sshd_port"), out int p) && p is > 0 and < 65536 ? p : 0;
@@ -495,7 +541,12 @@ public sealed class FortPortal : IBastionPortal
         rdpPort = Text(port, "rdp_port") is not { Length: > 0 } rdp ? 12025 : Regex.IsMatch(rdp, @"^\d{1,5}$") && int.Parse(rdp, System.Globalization.CultureInfo.InvariantCulture) is > 0 and < 65536 and var r ? r : 0;
     }
 
-    // ---------- the portal whose login page has no tenant (recorded 2026-11-30) ----------
+    /// <summary>Whether the tenantless portal's <c>fortAuthenticationCode</c> allows user name + SM3 password (<c>flag=2</c>):
+    /// plain password (<c>2-</c> / <c>2</c>), or optional USB Key (<c>128</c>) paired with password (<c>2</c>) when USB Key is
+    /// not forced (<paramref name="mode2Code"/> != <c>"4"</c>) and no mandatory third factor follows.</summary>
+    internal static bool IsPasswordAuthentication(string how, string mode2Code = "") =>
+        how is PasswordAuthentication or PasswordMethod
+        || (mode2Code != "4" && how is "128-2-" or "128-2" or "2-128-" or "2-128");
 
     /// <summary>Logs in as that portal's page (<c>login.js</c>) does: it asks the portal how the user logs in
     /// (<c>login/getUserCode</c>) and, for "用户名+密码" (<see cref="PasswordAuthentication"/>, the only one recorded), sends
@@ -506,6 +557,7 @@ public sealed class FortPortal : IBastionPortal
         if (user.Length == 0 || password.Length == 0) throw new FortPortalException("没有账号或密码");
         Plain(user, "用户名");
         tenantless = true;
+        refererPath = "login";
         string page = await GetPageAsync("login", ct);
         string r = PageRandom(page);
         // What the page does as it opens: a cluster that is on sends it to another address.
@@ -526,10 +578,10 @@ public sealed class FortPortal : IBastionPortal
         }
         if (Text(known, "SVSInit") == "fail") throw new FortPortalException("堡垒机说认证服务器初始化失败，没有登录");
         var fortUser = known.ValueKind == JsonValueKind.Object && known.TryGetProperty("fortUser", out var u) ? u : default;
-        string how = Text(fortUser, "fortAuthenticationCode");
+        string how = Text(fortUser, "fortAuthenticationCode"), mode2 = Text(known, "mode2Code");
         if (how.Length == 0) throw new FortPortalException("堡垒机网页没有给出这个账号的认证方式，没有登录。用户名对吗？登录页有“租户名称”的堡垒机要在账户里填写租户");
-        if (how.Contains("128-", StringComparison.Ordinal) && Text(known, "mode2Code") == "4") throw new FortPortalException("这个账号要用 USB Key 证书登录，本程序不支持");
-        if (how != PasswordAuthentication) throw new FortPortalException("这个账号在堡垒机上的认证方式（代码 " + Short(how) + "）还没有适配；已适配的是“用户名+密码”");
+        if (how.Split('-').Contains("128", StringComparer.Ordinal) && mode2 == "4") throw new FortPortalException("这个账号要用 USB Key 证书登录，本程序不支持");
+        if (!IsPasswordAuthentication(how, mode2)) throw new FortPortalException("这个账号在堡垒机上的认证方式（代码 " + Short(how) + "）还没有适配；已适配的是“用户名+密码”");
 
         // The page's save(): setsctime() again, then the fields of its getLoginData() for "2-".
         await AbcAsync(r, ct);
@@ -709,6 +761,7 @@ public sealed class FortPortal : IBastionPortal
         try { await PostAsync("login/do_logout", "", limit.Token); }
         catch (Exception e) when (e is FortPortalException or OperationCanceledException or FortCertificateException or ObjectDisposedException or HttpRequestException) { }
         signedIn = false;
+        refererPath = "login";
         sshPort = 0;
         rdpPort = 0;
     }
@@ -736,7 +789,7 @@ public sealed class FortPortal : IBastionPortal
             foreach (var row in rows.EnumerateArray().Take(500))
             {
                 string typeId = Text(row, "fortResourceTypeId");
-                bool desktop = tenantless && typeId == WindowsType;
+                bool desktop = tenantless && IsWindowsResource(typeId, Text(row, "fortResourceTypeCode"));
                 assets.Add(new FortAsset(Text(row, "fortResourceId"), Short(Text(row, "fortResourceName")), Short(Text(row, "fortResourceIp")), typeId, Short(Text(row, "fortResourceTypeName")), Accounts(Text(row, "fortAccounts"), tenantless),
                     CanSsh: !desktop, CanSftp: !desktop, CanDesktop: desktop, CanVnc: tenantless && !desktop));
             }
@@ -834,7 +887,7 @@ public sealed class FortPortal : IBastionPortal
     /// "127.0.0.1" means the portal's own address, an IP address is where the session is opened, anything else is refused.</summary>
     async Task<(string Vip, string Host)> VipAsync(CancellationToken ct)
     {
-        string vip = await PostForTextAsync("equipment/get_super_ip", "", ct);
+        string vip = (await PostForTextAsync("equipment/get_super_ip", "", ct)).TrimStart('\uFEFF').Trim();
         if (vip.Contains("<html", StringComparison.OrdinalIgnoreCase)) throw new FortPortalException("堡垒机要求重新登录（返回了网页而不是数据）", signedOut: true);
         if (vip == "127.0.0.1") return (vip, Host);
         // Digits, dots and colons only: IPAddress.TryParse also takes an IPv6 scope, which may be any text.

@@ -130,10 +130,19 @@
         </ItemsControl>
       </ScrollViewer>
       <Button Classes="row" Command="{Binding ToggleFindingsCommand}" IsVisible="{Binding HasMoreFindings}"><TextBlock Classes="caption" Text="{Binding MoreFindingsText}"/></Button>
-      <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding HasData}">
-        <TextBlock Classes="caption" Text="{Binding SystemLine}" ToolTip.Tip="{Binding SystemLine}"/>
-        <TextBlock Grid.Column="1" Classes="caption num" Text="{Binding UpdatedText}" Margin="8,0,4,0"/>
-      </Grid>
+      <c:RowsPanel Name="SystemSummary" Spacing="3" Background="Transparent" IsVisible="{Binding HasData}" ToolTip.Tip="{Binding SystemTooltip}">
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+          <TextBlock Name="OsDisplayText" Text="{Binding OsDisplay}" Foreground="{DynamicResource St.Text}" FontSize="11.5"/>
+          <Border Name="ArchBadge" Grid.Column="1" Background="{DynamicResource St.Pressed}" CornerRadius="4" Padding="6,1" Margin="0,0,4,0" VerticalAlignment="Center" IsVisible="{Binding HasArchitecture}" AutomationProperties.Name="CPU 架构">
+            <TextBlock Name="ArchBadgeText" Text="{Binding Architecture}" Classes="strong" FontSize="10.5" FontWeight="SemiBold"/>
+          </Border>
+        </Grid>
+        <TextBlock Name="HardwareLineText" Classes="caption" Text="{Binding HardwareLine}" IsVisible="{Binding HasHardwareLine}"/>
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+          <TextBlock Name="RuntimeLineText" Classes="caption" Text="{Binding RuntimeLine}"/>
+          <TextBlock Grid.Column="1" Classes="caption num" Text="{Binding UpdatedText}" Margin="0,0,4,0"/>
+        </Grid>
+      </c:RowsPanel>
     </c:RowsPanel>
     <Border DockPanel.Dock="Top" IsVisible="{Binding HasMessage}" Background="{DynamicResource St.Notice}" CornerRadius="6" Padding="10,6" Margin="8,0,8,8">
       <TextBlock Text="{Binding Message}" TextWrapping="Wrap"/>

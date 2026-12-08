@@ -9,6 +9,21 @@ public sealed record DiskCounters(ulong SectorsRead, ulong SectorsWritten);
 /// a PID reused since the list was read is never signalled.</summary>
 public sealed record ProcessInfo(int Pid, string User, string State, double Cpu, ulong RssBytes, string Started, string Command, string StartRaw = "");
 
+public sealed record HostSystemInfo(
+    string Architecture = "",
+    string Kernel = "",
+    string Hostname = "",
+    string CpuModel = "",
+    string CpuVendor = "",
+    int? Sockets = null,
+    int? CoresPerSocket = null,
+    int? ThreadsPerCore = null,
+    double? CpuMaxMhz = null,
+    string Virtualization = "")
+{
+    public static HostSystemInfo Empty { get; } = new();
+}
+
 public sealed record MonitorSample(
     OsInfo? Os, string TimeZone, double? Uptime, double[]? Load,
     IReadOnlyDictionary<string, ulong[]> Cpu,
@@ -17,7 +32,10 @@ public sealed record MonitorSample(
     IReadOnlyDictionary<string, DiskCounters> Disks,
     IReadOnlyDictionary<string, string> DeviceMapper,
     IReadOnlyDictionary<string, (ulong Rx, ulong Tx)> Network,
-    IReadOnlyList<ProcessInfo>? Processes);
+    IReadOnlyList<ProcessInfo>? Processes)
+{
+    public HostSystemInfo System { get; init; } = HostSystemInfo.Empty;
+}
 
 public sealed record MemoryReading(ulong Total, ulong Used, ulong Cache, ulong Free, ulong Available, ulong SwapTotal, ulong SwapUsed);
 public sealed record MountReading(MountInfo Info, double? ReadPerSecond, double? WritePerSecond)
@@ -53,8 +71,12 @@ public static class MonitorProbe
     public const int MaxOutputBytes = 2 * 1024 * 1024;
 
     public const string Command = "LC_ALL=C; export LC_ALL; " +
-        "printf 'FTS1\\nOS\\n'; head -n 40 /etc/os-release 2>/dev/null; " +
-        "printf 'TZ\\n'; date '+%Z %z' 2>/dev/null; " +
+        "printf 'FTS1\\nOS\\n'; if [ -s /etc/os-release ]; then head -n 40 /etc/os-release 2>/dev/null; else for r in /etc/kylin-release /etc/system-release /etc/redhat-release; do [ -s \"$r\" ] && { head -n 1 \"$r\" 2>/dev/null; break; }; done; fi; " +
+        "printf '\\nSYS\\n'; printf 'ARCH=%s\\nKERNEL=%s\\nHOST=%s\\n' \"$(uname -m 2>/dev/null)\" \"$(uname -r 2>/dev/null)\" \"$(uname -n 2>/dev/null)\"; " +
+        "[ -f /.dockerenv ] && printf 'CONTAINER=Docker\\n'; [ -f /run/.containerenv ] && printf 'CONTAINER=Container\\n'; " +
+        "lscpu 2>/dev/null | head -n 48; " +
+        "printf '\\nCPUINFO\\n'; head -n 48 /proc/cpuinfo 2>/dev/null; " +
+        "printf '\\nTZ\\n'; date '+%Z %z' 2>/dev/null; " +
         "printf 'UPTIME\\n'; cat /proc/uptime 2>/dev/null; " +
         "printf 'LOAD\\n'; cat /proc/loadavg 2>/dev/null; " +
         "printf 'CPU\\n'; grep '^cpu' /proc/stat 2>/dev/null | head -n 1025; " +
@@ -83,6 +105,12 @@ public static class MonitorProbe
         if (lines.Length == 0 || lines[0] != "FTS1") throw new IOException("监控响应格式不受支持（需要 Linux /proc）");
         string section = "";
         var os = new Dictionary<string, string>(StringComparer.Ordinal);
+        string unameArch = "", lscpuArch = "", kernel = "", hostname = "", container = "", hypervisor = "";
+        string lscpuModel = "", lscpuBiosModel = "", lscpuVendor = "";
+        string procModelName = "", procCpuModel = "", procHardware = "", procFallback = "", procVendor = "";
+        int? sockets = null, coresPerSocket = null, threadsPerCore = null, implementer = null, part = null;
+        double? cpuMaxMhz = null, cpuCurMhz = null, procMhz = null;
+        int sysLines = 0, cpuInfoLines = 0;
         string tz = "";
         double? uptime = null; double[]? load = null;
         var cpu = new Dictionary<string, ulong[]>(StringComparer.Ordinal);
@@ -95,7 +123,7 @@ public static class MonitorProbe
         bool dfHasType = false, dfSeen = false, dfAgain = false;
         foreach (var raw in lines.Skip(1))
         {
-            if (raw is "OS" or "TZ" or "UPTIME" or "LOAD" or "CPU" or "MEM" or "DF" or "DISKSTATS" or "DM" or "NET" or "PS")
+            if (raw is "OS" or "SYS" or "CPUINFO" or "TZ" or "UPTIME" or "LOAD" or "CPU" or "MEM" or "DF" or "DISKSTATS" or "DM" or "NET" or "PS")
             {
                 section = raw;
                 if (raw == "PS") processes = new();
@@ -106,8 +134,93 @@ public static class MonitorProbe
             switch (section)
             {
                 case "OS":
+                    if (raw.AsSpan().TrimStart().StartsWith("#", StringComparison.Ordinal)) break;
                     int eq = raw.IndexOf('=');
                     if (eq > 0 && os.Count < 64) os[raw[..eq].Trim()] = Clean(raw[(eq + 1)..].Trim().Trim('"', '\''), 80);
+                    else if (eq < 0 && os.Count == 0 && !raw.StartsWith("==>", StringComparison.Ordinal))
+                    {
+                        string fallbackLine = Clean(raw.Trim().Trim('"', '\''), 80);
+                        if (fallbackLine.Length > 0)
+                        {
+                            os["PRETTY_NAME"] = fallbackLine;
+                            int rel = fallbackLine.IndexOf(" release ", StringComparison.OrdinalIgnoreCase);
+                            if (rel > 0) { os["NAME"] = Clean(fallbackLine[..rel], 80); os["VERSION"] = Clean(fallbackLine[(rel + 9)..], 80); }
+                            else os["NAME"] = fallbackLine;
+                        }
+                    }
+                    break;
+                case "SYS":
+                    if (sysLines >= 64) break;
+                    sysLines++;
+                    if (raw.StartsWith("ARCH=", StringComparison.Ordinal)) { unameArch = Clean(raw[5..], 32); break; }
+                    if (raw.StartsWith("KERNEL=", StringComparison.Ordinal)) { kernel = Clean(raw[7..], 80); break; }
+                    if (raw.StartsWith("HOST=", StringComparison.Ordinal)) { hostname = Clean(raw[5..], 64); break; }
+                    if (raw.StartsWith("CONTAINER=", StringComparison.Ordinal)) { if (container.Length == 0) container = Clean(raw[10..], 32); break; }
+                    int sc = raw.IndexOf(':');
+                    if (sc <= 0) break;
+                    string sk = raw[..sc].Trim(), sv = Clean(raw[(sc + 1)..], 128);
+                    if (sv.Length == 0) break;
+                    if (sk.Equals("Architecture", StringComparison.OrdinalIgnoreCase)) lscpuArch = Clean(sv, 32);
+                    else if (sk.Equals("Vendor ID", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (TryParseHexCode(sv, out int vHex)) implementer ??= vHex;
+                        if (IsMeaningfulCpuText(sv) && !IsHexCode(sv)) lscpuVendor = Clean(sv, 48);
+                    }
+                    else if (sk.Equals("Model name", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (IsMeaningfulCpuModel(sv)) lscpuModel = Clean(sv, 96);
+                        else if (TryParseHexCode(sv, out int mHex)) part ??= mHex;
+                    }
+                    else if (sk.Equals("BIOS Model name", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (IsMeaningfulCpuModel(sv)) lscpuBiosModel = Clean(sv, 96);
+                    }
+                    else if (sk.Equals("Socket(s)", StringComparison.OrdinalIgnoreCase)) sockets = BoundedInt(sv, 1, 4096);
+                    else if (sk.Equals("Core(s) per socket", StringComparison.OrdinalIgnoreCase)) coresPerSocket = BoundedInt(sv, 1, 4096);
+                    else if (sk.Equals("Thread(s) per core", StringComparison.OrdinalIgnoreCase)) threadsPerCore = BoundedInt(sv, 1, 4096);
+                    else if (sk.Equals("CPU max MHz", StringComparison.OrdinalIgnoreCase)) cpuMaxMhz = BoundedDouble(sv, 1, 100000);
+                    else if (sk.Equals("CPU MHz", StringComparison.OrdinalIgnoreCase)) cpuCurMhz = BoundedDouble(sv, 1, 100000);
+                    else if (sk.Equals("Hypervisor vendor", StringComparison.OrdinalIgnoreCase) && IsMeaningfulCpuText(sv)) hypervisor = Clean(sv, 32);
+                    break;
+                case "CPUINFO":
+                    if (cpuInfoLines >= 64) break;
+                    cpuInfoLines++;
+                    int cc = raw.IndexOf(':');
+                    if (cc <= 0) break;
+                    string ck = raw[..cc].Trim(), cv = Clean(raw[(cc + 1)..], 128);
+                    if (cv.Length == 0) break;
+                    if (ck.Equals("model name", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (procModelName.Length == 0 && IsMeaningfulCpuModel(cv)) procModelName = Clean(cv, 96);
+                    }
+                    else if (ck.Equals("cpu model", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (procCpuModel.Length == 0 && IsMeaningfulCpuModel(cv)) procCpuModel = Clean(cv, 96);
+                    }
+                    else if (ck.Equals("Model", StringComparison.OrdinalIgnoreCase) || ck.Equals("Hardware", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (procHardware.Length == 0 && IsMeaningfulCpuModel(cv)) procHardware = Clean(cv, 96);
+                    }
+                    else if (ck == "Processor" || ck.Equals("uarch", StringComparison.OrdinalIgnoreCase) || ck.Equals("cpu", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (procFallback.Length == 0 && IsMeaningfulCpuModel(cv)) procFallback = Clean(cv, 96);
+                    }
+                    else if (ck.Equals("vendor_id", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (procVendor.Length == 0 && IsMeaningfulCpuText(cv) && !IsHexCode(cv)) procVendor = Clean(cv, 48);
+                    }
+                    else if (ck.Equals("cpu MHz", StringComparison.OrdinalIgnoreCase))
+                    {
+                        procMhz ??= BoundedDouble(cv, 1, 100000);
+                    }
+                    else if (ck.Equals("CPU implementer", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (TryParseHexCode(cv, out int imp)) implementer ??= imp;
+                    }
+                    else if (ck.Equals("CPU part", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (TryParseHexCode(cv, out int p)) part ??= p;
+                    }
                     break;
                 case "TZ":
                     tz = w.Length >= 2 ? $"{Clean(w[0], 10)} GMT{Clean(w[1], 6)}" : Clean(w[0], 16);
@@ -163,9 +276,94 @@ public static class MonitorProbe
                     break;
             }
         }
-        OsInfo? info = os.Count == 0 ? null : new OsInfo(os.GetValueOrDefault("NAME", os.GetValueOrDefault("ID", "Linux")), os.GetValueOrDefault("VERSION", os.GetValueOrDefault("VERSION_ID", "")), os.GetValueOrDefault("PRETTY_NAME", ""));
-        return new MonitorSample(info, tz, uptime, load, cpu, mem, mounts, disks, dm, net, processes);
+        OsInfo? info = os.Count == 0 ? null : new OsInfo(
+            FirstNonEmpty(os.GetValueOrDefault("NAME", ""), os.GetValueOrDefault("ID", ""), "Linux"),
+            FirstNonEmpty(os.GetValueOrDefault("VERSION", ""), os.GetValueOrDefault("VERSION_ID", "")),
+            os.GetValueOrDefault("PRETTY_NAME", ""));
+        string arch = unameArch.Length > 0 ? unameArch : lscpuArch;
+        string vendor = lscpuVendor.Length > 0 ? lscpuVendor : procVendor;
+        implementer ??= VendorImplementer(vendor);
+        string midrModel = MapArmMidr(implementer, part);
+        string cpuModel = FirstNonEmpty(lscpuModel, lscpuBiosModel, procModelName, procCpuModel, procHardware, midrModel, procFallback);
+        string virt = hypervisor.Length > 0 ? hypervisor : container;
+        double? maxMhz = cpuMaxMhz ?? cpuCurMhz ?? procMhz;
+        var system = (arch.Length == 0 && kernel.Length == 0 && hostname.Length == 0 && cpuModel.Length == 0 && vendor.Length == 0
+            && sockets == null && coresPerSocket == null && threadsPerCore == null && maxMhz == null && virt.Length == 0)
+            ? HostSystemInfo.Empty
+            : new HostSystemInfo(arch, kernel, hostname, cpuModel, vendor, sockets, coresPerSocket, threadsPerCore, maxMhz, virt);
+        return new MonitorSample(info, tz, uptime, load, cpu, mem, mounts, disks, dm, net, processes) { System = system };
     }
+
+    static string FirstNonEmpty(params string[] values)
+    {
+        foreach (string v in values) if (v.Length > 0) return v;
+        return "";
+    }
+
+    static int? BoundedInt(string s, int min, int max) =>
+        int.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out int v) && v >= min && v <= max ? v : null;
+
+    static double? BoundedDouble(string s, double min, double max) =>
+        double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v >= min && v <= max ? v : null;
+
+    static bool IsHexCode(string s) => TryParseHexCode(s, out _);
+
+    static bool TryParseHexCode(string s, out int value)
+    {
+        value = 0;
+        return s.Length is >= 3 and <= 10
+            && (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            && int.TryParse(s.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+    }
+
+    static bool IsMeaningfulCpuText(string s) =>
+        s.Length > 0
+        && !s.Equals("-", StringComparison.Ordinal)
+        && !s.Equals("unknown", StringComparison.OrdinalIgnoreCase)
+        && !s.Equals("n/a", StringComparison.OrdinalIgnoreCase)
+        && !s.Equals("none", StringComparison.OrdinalIgnoreCase)
+        && !s.Equals("null", StringComparison.OrdinalIgnoreCase)
+        && !s.Equals("not specified", StringComparison.OrdinalIgnoreCase)
+        && !s.Equals("default string", StringComparison.OrdinalIgnoreCase)
+        && !s.Equals("to be filled by o.e.m.", StringComparison.OrdinalIgnoreCase);
+
+    static bool IsMeaningfulCpuModel(string s) =>
+        IsMeaningfulCpuText(s)
+        && !IsHexCode(s)
+        && !double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out _);
+
+    static int? VendorImplementer(string vendor) => vendor.ToLowerInvariant() switch
+    {
+        "arm" => 0x41,
+        "hisilicon" => 0x48,
+        "phytium" => 0x70,
+        "ampere" => 0xc0,
+        "apple" => 0x61,
+        _ => null,
+    };
+
+    static string MapArmMidr(int? implementer, int? part) => (implementer, part) switch
+    {
+        (0x48, 0xd01) => "Kunpeng 920",
+        (0x48, 0xd02) => "Kunpeng 930",
+        (0x48, not null) => "HiSilicon Kunpeng ARM64",
+        (0x70, 0x660 or 0x661 or 0x662 or 0x663 or 0x303 or 0x862) => "Phytium ARM64",
+        (0x70, not null) => "Phytium ARM64",
+        (0x41, 0xd0c) => "ARM Neoverse-N1",
+        (0x41, 0xd40) => "ARM Neoverse-V1",
+        (0x41, 0xd49) => "ARM Neoverse-N2",
+        (0x41, 0xd4f) => "ARM Neoverse-V2",
+        (0x41, 0xd03) => "ARM Cortex-A53",
+        (0x41, 0xd05) => "ARM Cortex-A55",
+        (0x41, 0xd07) => "ARM Cortex-A57",
+        (0x41, 0xd08) => "ARM Cortex-A72",
+        (0x41, 0xd09) => "ARM Cortex-A73",
+        (0x41, 0xd0a) => "ARM Cortex-A75",
+        (0x41, 0xd0b) => "ARM Cortex-A76",
+        (0xc0, 0xac3 or 0xac4) => "Ampere Altra",
+        (0x61, _) => "Apple Silicon",
+        _ => "",
+    };
 
     static readonly string[] Months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 

@@ -19,7 +19,9 @@ public sealed class InstanceBroker : IDisposable
     /// share one instance per user. Windows keeps its name per logon session either way.</param>
     /// <param name="queue">Launches that come at the same moment are all taken. Without it the pipe is gone for a moment
     /// after each, and on macOS and Linux a launch that was waiting then fails.</param>
-    public static async Task<(InstanceBroker? Primary, bool Forwarded)> StartAsync(string name, string[] args, Func<string[], bool> accept, CancellationToken ct, bool acrossSessions = false, bool queue = false)
+    /// <param name="allowForeground">Windows: grants the pipe server process foreground-activation permission before
+    /// sending the launch frame so the running instance can bring its window to the front.</param>
+    public static async Task<(InstanceBroker? Primary, bool Forwarded)> StartAsync(string name, string[] args, Func<string[], bool> accept, CancellationToken ct, bool acrossSessions = false, bool queue = false, bool allowForeground = false)
     {
         // The primary owns the mutex on the caller's main thread. StartAsync never
         // awaits on that branch, so release remains on the same STA at normal exit.
@@ -35,11 +37,32 @@ public sealed class InstanceBroker : IDisposable
         try
         {
             using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-            await client.ConnectAsync(timeout.Token); byte[] header = new byte[4]; BinaryPrimitives.WriteInt32LittleEndian(header, bytes.Length);
+            await client.ConnectAsync(timeout.Token);
+            if (allowForeground && OperatingSystem.IsWindows()) AllowPipeServerForeground(client.SafePipeHandle);
+            byte[] header = new byte[4]; BinaryPrimitives.WriteInt32LittleEndian(header, bytes.Length);
             await client.WriteAsync(header, timeout.Token); await client.WriteAsync(bytes, timeout.Token); await client.FlushAsync(timeout.Token); byte[] ack = new byte[1]; await client.ReadExactlyAsync(ack, timeout.Token); if (ack[0] != 1) throw new IOException("现有实例没有确认转交"); return (null, true);
         }
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    static void AllowPipeServerForeground(Microsoft.Win32.SafeHandles.SafePipeHandle pipe)
+    {
+        try
+        {
+            if (!pipe.IsInvalid && !pipe.IsClosed && GetNamedPipeServerProcessId(pipe, out uint serverPid) && serverPid is not (0 or uint.MaxValue))
+                _ = AllowSetForegroundWindow(serverPid);
+        }
+        catch { }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle Pipe, out uint ServerProcessId);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    static extern bool AllowSetForegroundWindow(uint dwProcessId);
     async Task Listen()
     {
         while (!lifetime.IsCancellationRequested)

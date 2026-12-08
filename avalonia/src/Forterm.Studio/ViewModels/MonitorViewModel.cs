@@ -110,7 +110,7 @@ public sealed class MonitorViewModel : ObservableObject, IDisposable
     readonly CancellationTokenSource lifetime = new();
     int refreshing, disposed, interval, minutes = 3;
     bool visible, hasData, loading, stalled, byMemory;
-    string message = "", systemLine = "", updated = "", cpuText = "—", user = "—", system = "—", wait = "—", steal = "—", load = "—", memText = "—", memUsed = "", memCache = "", memFree = "", memTotal = "",
+    string message = "", systemLine = "", osDisplay = "", architecture = "", hardwareLine = "", runtimeLine = "", systemTooltip = "", updated = "", cpuText = "—", user = "—", system = "—", wait = "—", steal = "—", load = "—", memText = "—", memUsed = "", memCache = "", memFree = "", memTotal = "",
         swap = "", upSpeed = "—", downSpeed = "—", upTotal = "—", downTotal = "—", readSpeed = "—", writeSpeed = "—", osName = "";
     IReadOnlyList<CoreRow> cores = Array.Empty<CoreRow>();
     CoreRow? hoveredCore;
@@ -186,7 +186,19 @@ public sealed class MonitorViewModel : ObservableObject, IDisposable
     // ---------- overview ----------
 
     public string OsName { get => osName; private set => Set(ref osName, value); }
-    /// <summary>"Ubuntu 24.04.5 LTS · 8 核 · 已运行 12 天 · CST GMT+0800".</summary>
+    /// <summary>Full human-readable OS name, e.g. "Kylin Linux Advanced Server V10 (Halberd)".</summary>
+    public string OsDisplay { get => osDisplay; private set => Set(ref osDisplay, value); }
+    /// <summary>Standard CPU architecture name (x86_64, aarch64, loongarch64, sw_64, riscv64…), shown as a badge.</summary>
+    public string Architecture { get => architecture; private set { if (Set(ref architecture, value)) Raise(nameof(HasArchitecture)); } }
+    public bool HasArchitecture => architecture.Length > 0;
+    /// <summary>Compact processor model, core/thread topology and virtualization summary.</summary>
+    public string HardwareLine { get => hardwareLine; private set { if (Set(ref hardwareLine, value)) Raise(nameof(HasHardwareLine)); } }
+    public bool HasHardwareLine => hardwareLine.Length > 0;
+    /// <summary>Kernel release, uptime, hostname and timezone summary.</summary>
+    public string RuntimeLine { get => runtimeLine; private set => Set(ref runtimeLine, value); }
+    /// <summary>Multi-line full unshortened host/OS/CPU/kernel tooltip.</summary>
+    public string SystemTooltip { get => systemTooltip; private set => Set(ref systemTooltip, value); }
+    /// <summary>"Ubuntu 24.04.5 LTS · x86_64 · 8 核 · 已运行 12 天 · CST GMT+0800".</summary>
     public string SystemLine { get => systemLine; private set => Set(ref systemLine, value); }
     /// <summary>Worst first; empty when nothing stands out.</summary>
     public IReadOnlyList<MonitorFinding> Findings { get; private set; } = Array.Empty<MonitorFinding>();
@@ -352,7 +364,7 @@ public sealed class MonitorViewModel : ObservableObject, IDisposable
         IsLoading = true;
         try
         {
-            if (Commands is { } commands && !await commands.AllowAsync("读取监控", "只读命令（读取 /proc、df、ps）", byUser))
+            if (Commands is { } commands && !await commands.AllowAsync("读取监控", "只读命令（读取 /proc、uname、df、ps）", byUser))
             {
                 Message = byUser ? "没有读取监控" : "这台服务器上次在执行命令后断开了连接，监控没有自动读取；点刷新按钮，确认后读取。";
                 if (!byUser && interval > 0) { loop?.Cancel(); loop = null; IsStalled = true; }
@@ -400,9 +412,19 @@ public sealed class MonitorViewModel : ObservableObject, IDisposable
         if (history.Count > HistoryLength) history.RemoveRange(0, history.Count - HistoryLength);
         UpdatedText = now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + " 更新";
 
-        OsName = s.Os?.Name ?? "Linux";
-        string version = s.Os?.Version.Length > 0 ? s.Os.Version : s.Os?.Pretty ?? "";
-        SystemLine = string.Join(" · ", new[] { $"{OsName} {version}".Trim(), r.Cores.Count > 0 ? $"{r.Cores.Count} 核" : "", s.Uptime is { } up ? "已运行 " + FormatUptime(up) : "", s.TimeZone }.Where(x => x.Length > 0));
+        OsName = s.Os?.Name is { Length: > 0 } osn ? osn : "Linux";
+        OsDisplay = FormatOsDisplay(s.Os, OsName);
+        var sys = s.System;
+        Architecture = sys.Architecture;
+        string compactCpu = CompactCpuModel(sys.CpuModel);
+        string topology = FormatCoreTopology(sys, r.Cores.Count);
+        HardwareLine = string.Join(" · ", new[] { compactCpu, topology, sys.Virtualization }.Where(x => x.Length > 0));
+        string kernelCompact = sys.Kernel.Length > 0 ? "内核 " + CompactKernel(sys.Kernel, sys.Architecture) : "";
+        string uptimeText = s.Uptime is { } up ? "已运行 " + FormatUptime(up) : "";
+        string hostText = IsDisplayableHost(sys.Hostname) ? sys.Hostname : "";
+        RuntimeLine = string.Join(" · ", new[] { kernelCompact, uptimeText, hostText, s.TimeZone }.Where(x => x.Length > 0));
+        SystemLine = string.Join(" · ", new[] { OsDisplay, sys.Architecture, compactCpu, topology, sys.Virtualization, kernelCompact, uptimeText, s.TimeZone }.Where(x => x.Length > 0));
+        SystemTooltip = BuildSystemTooltip(OsDisplay, sys, r.Cores.Count, uptimeText, s.TimeZone);
 
         CpuText = Percent(r.CpuTotal);
         UserText = Percent(r.Breakdown?.User);
@@ -535,6 +557,132 @@ public sealed class MonitorViewModel : ObservableObject, IDisposable
         if (program.EndsWith(':')) return (command, "");
         string name = program[(program.LastIndexOf('/') + 1)..];
         return (name.Length > 0 ? name : program, rest);
+    }
+
+    internal static string FormatOsDisplay(OsInfo? os, string fallbackName = "Linux")
+    {
+        string fallback = string.IsNullOrWhiteSpace(fallbackName) ? "Linux" : fallbackName.Trim();
+        if (os == null) return fallback;
+        string name = !string.IsNullOrWhiteSpace(os.Name) ? os.Name.Trim() : fallback;
+        if (!string.IsNullOrWhiteSpace(os.Version))
+        {
+            string ver = os.Version.Trim();
+            return ver.StartsWith(name, StringComparison.OrdinalIgnoreCase) ? ver : $"{name} {ver}".Trim();
+        }
+        if (!string.IsNullOrWhiteSpace(os.Pretty))
+            return os.Pretty.Trim();
+        return name;
+    }
+
+    public static string DescribeArchitecture(string arch)
+    {
+        string trimmed = arch.Trim();
+        return trimmed.ToLowerInvariant() switch
+        {
+            "" => "",
+            "x86_64" or "amd64" => $"{trimmed}（AMD64 / 64 位）",
+            "aarch64" or "arm64" => $"{trimmed}（ARM64 / 64 位）",
+            "loongarch64" => $"{trimmed}（LoongArch64 / 64 位）",
+            "sw_64" => $"{trimmed}（申威 64 位）",
+            "riscv64" => $"{trimmed}（RISC-V 64 位）",
+            "mips64" or "mips64el" => $"{trimmed}（MIPS64 / 64 位）",
+            "ppc64le" or "ppc64" => $"{trimmed}（PowerPC 64 位）",
+            "s390x" => $"{trimmed}（IBM Z / 64 位）",
+            "armv7l" or "armv7" or "armhf" => $"{trimmed}（ARM 32 位）",
+            "i386" or "i686" or "x86" => $"{trimmed}（x86 32 位）",
+            _ => trimmed,
+        };
+    }
+
+    public static string CompactCpuModel(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        string s = raw
+            .Replace("(R)", "", StringComparison.OrdinalIgnoreCase)
+            .Replace("®", "", StringComparison.Ordinal)
+            .Replace("(TM)", "", StringComparison.OrdinalIgnoreCase)
+            .Replace("™", "", StringComparison.Ordinal)
+            .Replace("(C)", "", StringComparison.OrdinalIgnoreCase)
+            .Replace("To Be Filled By O.E.M.", "", StringComparison.OrdinalIgnoreCase);
+        s = string.Join(' ', s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        s = s.Replace(" CPU @", " @", StringComparison.OrdinalIgnoreCase)
+             .Replace(" CPU ", " ", StringComparison.OrdinalIgnoreCase);
+        if (s.EndsWith(" Processor", StringComparison.OrdinalIgnoreCase) && s.Length > " Processor".Length)
+            s = s[..^" Processor".Length].TrimEnd();
+        else if (s.EndsWith(" CPU", StringComparison.OrdinalIgnoreCase) && s.Length > " CPU".Length)
+            s = s[..^" CPU".Length].TrimEnd();
+        return string.Join(' ', s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    public static string CompactKernel(string kernel, string arch)
+    {
+        string k = kernel.Trim(), a = arch.Trim();
+        if (k.Length == 0 || a.Length == 0) return k;
+        string suffix = "." + a;
+        return k.Length > suffix.Length && k.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
+            ? k[..^suffix.Length]
+            : k;
+    }
+
+    internal static string FormatCoreTopology(HostSystemInfo sys, int logicalCores)
+    {
+        int phys = sys.Sockets is > 0 and <= 4096 && sys.CoresPerSocket is > 0 and <= 4096 ? sys.Sockets.Value * sys.CoresPerSocket.Value : 0;
+        if (phys > 0 && sys.ThreadsPerCore is > 1 and <= 4096 && logicalCores > phys)
+            return $"{phys} 核 {logicalCores} 线程";
+        if (logicalCores > 0)
+            return $"{logicalCores} 核";
+        if (phys > 0)
+            return $"{phys} 核";
+        return "";
+    }
+
+    static bool IsDisplayableHost(string hostname) =>
+        hostname.Length > 0
+        && !hostname.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+        && !hostname.Equals("localhost.localdomain", StringComparison.OrdinalIgnoreCase);
+
+    static string BuildSystemTooltip(string osDisplay, HostSystemInfo sys, int logicalCores, string uptimeText, string timeZone)
+    {
+        var lines = new List<string>(7) { $"系统：{osDisplay}" };
+        if (sys.Architecture.Length > 0)
+            lines.Add($"架构：{DescribeArchitecture(sys.Architecture)}");
+
+        int phys = sys.Sockets is > 0 and <= 4096 && sys.CoresPerSocket is > 0 and <= 4096
+            ? sys.Sockets.Value * sys.CoresPerSocket.Value
+            : 0;
+        string topology = FormatCoreTopology(sys, logicalCores);
+        string detailedTopo = sys.Sockets is > 1 and <= 4096 && sys.CoresPerSocket is > 0 and <= 4096
+            && (logicalCores == 0 || logicalCores >= phys)
+            ? (topology.Length > 0 ? $"{sys.Sockets.Value} 路 × {sys.CoresPerSocket.Value} 核，共 {topology}" : $"{sys.Sockets.Value} 路 × {sys.CoresPerSocket.Value} 核")
+            : topology;
+        if (sys.CpuMaxMhz is >= 100 && !sys.CpuModel.Contains("GHz", StringComparison.OrdinalIgnoreCase) && !sys.CpuModel.Contains("MHz", StringComparison.OrdinalIgnoreCase))
+        {
+            string freq = sys.CpuMaxMhz.Value >= 1000
+                ? $"{(sys.CpuMaxMhz.Value / 1000d).ToString("0.##", CultureInfo.InvariantCulture)} GHz"
+                : $"{sys.CpuMaxMhz.Value.ToString("0", CultureInfo.InvariantCulture)} MHz";
+            detailedTopo = detailedTopo.Length > 0 ? $"{detailedTopo}，{freq}" : freq;
+        }
+        string cpuName = sys.CpuModel.Length > 0 ? sys.CpuModel : sys.CpuVendor;
+        if (cpuName.Length > 0 && detailedTopo.Length > 0)
+            lines.Add($"处理器：{cpuName}（{detailedTopo}）");
+        else if (cpuName.Length > 0)
+            lines.Add($"处理器：{cpuName}");
+        else if (detailedTopo.Length > 0)
+            lines.Add($"处理器：{detailedTopo}");
+
+        if (sys.Virtualization.Length > 0)
+            lines.Add($"虚拟化：{sys.Virtualization}");
+        if (sys.Kernel.Length > 0)
+            lines.Add($"内核：Linux {sys.Kernel}");
+        if (sys.Hostname.Length > 0)
+            lines.Add($"主机名：{sys.Hostname}");
+        if (uptimeText.Length > 0 && timeZone.Length > 0)
+            lines.Add($"运行时长：{uptimeText}（{timeZone}）");
+        else if (uptimeText.Length > 0)
+            lines.Add($"运行时长：{uptimeText}");
+        else if (timeZone.Length > 0)
+            lines.Add($"时区：{timeZone}");
+        return string.Join('\n', lines);
     }
 
     static string FormatUptime(double seconds)

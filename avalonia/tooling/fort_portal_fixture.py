@@ -62,8 +62,11 @@ FAIL = os.getenv('FORT_FAIL', '')
 SID = os.getenv('FORT_SID', '0f8fad5b-d9cb-469f-a165-70867728950e')
 OFFERED = [m for m in os.getenv('FORT_METHODS', '2,34').split(',') if m]
 TENANTLESS = os.getenv('FORT_TENANTLESS') == '1'
+COOKIE_NO_PATH = os.getenv('FORT_COOKIE_NO_PATH') == '1'
+ABC_EMPTY = os.getenv('FORT_ABC_EMPTY') == '1'
 AUTH_CODE = os.getenv('FORT_AUTH_CODE', '2-')
 VIP = os.getenv('FORT_VIP', '127.0.0.1')
+CLEAN_VIP = VIP.lstrip('\ufeff').strip()
 POLICY = json.loads(os.getenv('FORT_POLICY') or '{"fortPasswordLengthMin": 8, "fortPasswordLengthMax": 32, "fortDigitalLength": "1", "fortLowercaseLetterLength": "1", "fortCapitalLetterLength": "0", "fortSpecialCharactersLength": "1", "fortConsecutiveNum": "3"}')
 # The page's list of passwords that are too simple, as mapUtil.js has it (FORT_FAIL=weak puts the synthetic password in).
 WEAK_LIST = ('function Map(){}function getPassword(u){var t=u.replace(/;:;/g,"aaaaa").replace(/;ooo;/g,"abcde").replace(/@/g,";:;").replace(/.com/g,";ooo;"),u=new Map;return '
@@ -71,9 +74,9 @@ WEAK_LIST = ('function Map(){}function getPassword(u){var t=u.replace(/;:;/g,"aa
 
 NAMES = {'2': '2-用户名+密码(默认方式)', '34': '34-用户名+密码+手机APP动态口令', '8': '8-LDAP'}
 lock = threading.Lock()
-stats = {'codes': [], 'loginMethods': [], 'calls': [], 'unsigned': [], 'badSignature': [], 'badToken': [], 'logins': 0, 'logouts': 0, 'registered': [], 'targets': [], 'userAgents': [], 'noPass': [], 'userCodes': [], 'credentials': [], 'strangers': [],
+stats = {'codes': [], 'loginMethods': [], 'calls': [], 'unsigned': [], 'badSignature': [], 'badToken': [], 'logins': 0, 'logouts': 0, 'registered': [], 'targets': [], 'userAgents': [], 'origins': [], 'referers': [], 'noPass': [], 'userCodes': [], 'credentials': [], 'strangers': [],
          'rdpVersions': 0, 'rdpCodes': [], 'desktops': [], 'vncs': []}
-session = {'cookie': None, 'logged': False, 'access': None, 'action': None, 'form': None}
+session = {'cookie': None, 'initial_cookie': None, 'logged': False, 'access': None, 'action': None, 'form': None}
 ASSETS = [
     {'fortResourceId': 'res%021d' % i, 'fortResourceName': f'synthetic-{i:02d}', 'fortResourceIp': f'192.0.2.{i}', 'fortResourceIps': '',
      'fortResourceTypeName': 'Linux', 'fortResourceTypeId': '1000000000076', 'fortAccounts': f'acc{i:021d}:root|usr{i:021d}:$user',
@@ -84,12 +87,31 @@ if TENANTLESS:
     for i, a in enumerate(ASSETS, 1): a['fortAccounts'] = f'acc{i:021d}|:|root|;|usr{i:021d}|:|$user|;|dom{i:021d}|:|corp/admin'
     PRESET = {'acc': 'root', 'dom': 'corp\\admin'}
 WINDOWS = '1000000000024'
+WINDOWS_TYPES = {
+    '1000000000005', WINDOWS, '1000000000025', '1000000000026', '1000000000027',
+    '1000000000028', '1000000000048', '1000000000049', '1000000000050', '1000000000075',
+}
 TYPED = ('$user', '$user(local)', '$anonymous')
 VNC = os.getenv('FORT_VNC') == '1' and TENANTLESS
 VNC_TYPED = ('$user', '$user(local)')
 if VNC:
     # Every way the page's VNC branch takes an account: $user(local) asks too, $anonymous does not.
     for i, a in enumerate(ASSETS, 1): a['fortAccounts'] += f'|;|loc{i:021d}|:|$user(local)|;|ano{i:021d}|:|$anonymous'
+if os.getenv('FORT_MIXED_OS') == '1' and TENANTLESS:
+    ASSETS[:0] = [
+        {'fortResourceId': 'kyl000000000000000000097', 'fortResourceName': 'synthetic-kylin-01', 'fortResourceIp': '192.0.2.97', 'fortResourceIps': '',
+         'fortResourceTypeName': '银河麒麟', 'fortResourceTypeId': '1000000000076', 'fortResourceTypeCode': 'gch',
+         'fortAccounts': 'acc970000000000000000097|:|root|;|usr970000000000000000097|:|$user|;|dom970000000000000000097|:|corp/admin',
+         'fortProtocolClient': None, 'fortOperationsProtocol': None, 'fortResourceState': '1', 'fortTargetCode': '22'},
+        {'fortResourceId': 'w160000000000000000098', 'fortResourceName': 'synthetic-win2016-01', 'fortResourceIp': '192.0.2.98', 'fortResourceIps': '',
+         'fortResourceTypeName': 'Windows Server 2016', 'fortResourceTypeId': '1000000000028', 'fortResourceTypeCode': 'Windows',
+         'fortAccounts': 'acc980000000000000000098|:|Administrator|;|dom980000000000000000098|:|corp/admin',
+         'fortProtocolClient': None, 'fortOperationsProtocol': None, 'fortResourceState': '1', 'fortTargetCode': '3389'},
+        {'fortResourceId': 'pre000000000000000000099', 'fortResourceName': 'acc_only', 'fortResourceIp': '192.0.2.99', 'fortResourceIps': '',
+         'fortResourceTypeName': 'CentOS', 'fortResourceTypeId': '1000000000045', 'fortResourceTypeCode': 'Unix',
+         'fortAccounts': 'acc990000000000000000099|:|root|;|dom990000000000000000099|:|corp/admin',
+         'fortProtocolClient': None, 'fortOperationsProtocol': None, 'fortResourceState': '1', 'fortTargetCode': '22'},
+    ]
 if os.getenv('FORT_WINDOWS') == '1':
     for i in range(31, 34):
         names = [('acc', 'Administrator'), ('usr', '$user'), ('dom', 'corp/admin'), ('ads', '$aduser'), ('loc', '$user(local)'), ('ano', '$anonymous')]
@@ -118,6 +140,9 @@ def one_equals(value):
 def ad_login():
     way = LOGIN_METHOD.split('-')
     return way[0] == '8' or (way[0] == '128' and '8' in way[1:3])
+
+def is_windows(resource):
+    return resource.get('fortResourceTypeCode', '').lower() == 'windows' or resource.get('fortResourceTypeId') in WINDOWS_TYPES
 
 def accounts_of(resource):
     text = resource['fortAccounts']
@@ -205,6 +230,31 @@ class Portal(http.server.BaseHTTPRequestHandler):
             if '=' in part: k, v = part.strip().split('=', 1); jar[k] = v
         return jar.get('FORTSESSIONID')
 
+    def cookies_named(self, name='FORTSESSIONID'):
+        out = []
+        for part in (self.headers.get('Cookie') or '').split(';'):
+            if '=' in part:
+                k, v = part.strip().split('=', 1)
+                if k == name: out.append(v)
+        return out
+
+    def valid_cookie(self, full_path):
+        if not COOKIE_NO_PATH:
+            return self.cookie() == session['cookie'] and session['cookie'] is not None
+        vals = self.cookies_named('FORTSESSIONID')
+        init = session['initial_cookie']
+        if init is None: return False
+        if not session['logged']: return vals == [init]
+        if full_path == '/fort/login' or full_path.startswith('/fort/login/'):
+            return len(vals) == 2 and set(vals) == {session['cookie'], init}
+        return vals == [init]
+
+    def record_headers(self):
+        origin = self.headers.get('Origin') or ''
+        referer = self.headers.get('Referer') or ''
+        if origin: stats['origins'].append(origin)
+        if referer: stats['referers'].append(referer)
+
     def signed(self, query):
         """rd1/rd2 of the address (pages, and every call of the tenant portal)."""
         return self.valid(query.get('rd1', [''])[0], query.get('rd2', [''])[0])
@@ -217,16 +267,19 @@ class Portal(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path); q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
-        with lock: stats['calls'].append('GET ' + u.path); stats['userAgents'].append(self.headers.get('User-Agent', ''))
+        with lock:
+            stats['calls'].append('GET ' + u.path); stats['userAgents'].append(self.headers.get('User-Agent', ''))
+            self.record_headers()
         if u.path == '/fort/login':
             sid = secrets.token_hex(16)
-            with lock: session.update(cookie=sid, logged=False, access=None, action=None)
+            with lock: session.update(cookie=sid, initial_cookie=sid, logged=False, access=None, action=None, form=None)
             tenant = '' if TENANTLESS else '<input id="tenantName"/>'
+            set_cookie = f'FORTSESSIONID={sid}; HttpOnly' if COOKIE_NO_PATH else f'FORTSESSIONID={sid}; Path=/fort; HttpOnly'
             return self.send(200, f'<html><body><form><input type="hidden" id="r" value="4711"/>{tenant}</form></body></html>', 'text/html;charset=UTF-8',
-                             {'Set-Cookie': f'FORTSESSIONID={sid}; Path=/fort; HttpOnly'})
+                             {'Set-Cookie': set_cookie})
         if u.path == '/fort/trust/js/common/mapUtil.js' and TENANTLESS and os.getenv('FORT_NO_WEAK_LIST') != '1':
             return self.send(200, WEAK_LIST, 'application/javascript')
-        if self.cookie() != session['cookie']: return self.send(302, '', headers={'Location': '/fort/login'})
+        if not self.valid_cookie(u.path): return self.send(302, '', headers={'Location': '/fort/login'})
         if u.path == '/fort/': return self.send(200, '<html><frameset></frameset></html>', 'text/html;charset=UTF-8')
         if u.path == '/fort/operation/sso/sso':
             if not self.signed(q): return self.bad_signature(u.path)
@@ -243,8 +296,10 @@ class Portal(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get('Content-Length') or 0); raw = self.rfile.read(length).decode()
         form = {k: v[0] for k, v in urllib.parse.parse_qs(raw, keep_blank_values=True).items()}
         path = u.path[len('/fort/'):] if u.path.startswith('/fort/') else u.path
-        with lock: stats['calls'].append('POST ' + path)
-        if self.cookie() != session['cookie'] or session['cookie'] is None: return self.send(302, '', headers={'Location': '/fort/login'})
+        with lock:
+            stats['calls'].append('POST ' + path)
+            self.record_headers()
+        if not self.valid_cookie(u.path): return self.send(302, '', headers={'Location': '/fort/login'})
         if path == 'login/abc':
             if TENANTLESS:
                 # The page's own wrapper leaves login/abc alone: no token, no signature; its address goes through encode64.
@@ -256,6 +311,8 @@ class Portal(http.server.BaseHTTPRequestHandler):
             # The page does not look at the answer; a wrong one is recorded for the tests to see.
             if not ok:
                 with lock: stats['badSignature'].append(path)
+            if ok and ABC_EMPTY:
+                return self.send(200, b'', 'text/plain')
             return self.json({} if ok else {'errorMessage': 'abc'})
         if TENANTLESS:
             # Signed in the headers, never in the address.
@@ -294,17 +351,19 @@ class Portal(http.server.BaseHTTPRequestHandler):
                 or fields.get('username') != USER or fields.get('pwd') != sm3(PASSWORD) or not code_ok
                 or fields.get('fortTenantIdReal') != 'r' * 24 or FAIL == 'password'):
             return self.json({'success': 'success', 'errorList': [{'error': '用户名或密码错误，还可以尝试4次'}]})
-        rotated = secrets.token_hex(16)
+        rotated = secrets.token_hex(32 if COOKIE_NO_PATH else 16)
         with lock: session.update(logged=True, access='access-1', action='action-1', cookie=rotated)
         answer = {'fortPasswordStrategy': {'fortPeriod': '90'}, 'errorList': [], 'success': 'success', 'isAdmin': '0', 'actionToken': 'action-1',
                   'fortForbiddenCharacter': [], 'fortPeriod': '0', 'accessToken': 'access-1'}
         if FAIL == 'change-password': answer['fortPeriod'] = '2'
         if FAIL == 'admin-ip': answer['fortAdminIp'] = '不允许从这个地址登录'
-        return self.json(answer, headers={'Set-Cookie': f'FORTSESSIONID={rotated}; Path=/fort; HttpOnly'})
+        set_cookie = f'FORTSESSIONID={rotated}; Max-Age=1800; Secure; HttpOnly' if COOKIE_NO_PATH else f'FORTSESSIONID={rotated}; Path=/fort; HttpOnly'
+        return self.json(answer, headers={'Set-Cookie': set_cookie})
     def p_login_isWarn(self, form, q, raw):
         with lock: stats['calls'].append('isWarn:' + ('answer' if '"success"' in raw and '"accessToken"' in raw else 'other'))
         return self.json({'isWarn': 'msg'} if FAIL == 'session-warn' else {'isWarn': ''})
-    def p_login_setReload2(self, form, q, raw): return self.json({'success': 'success'})
+    def p_login_setReload2(self, form, q, raw):
+        return self.send(200, b'\xef\xbb\xbf\r\n', 'text/plain') if ABC_EMPTY else self.json({'success': 'success'})
     def p_login_search_login(self, form, q, raw):
         if not session['logged']: return self.json({'success': 'success', 'user': ''})
         with lock: session.update(access='access-2', action='action-2')
@@ -330,13 +389,14 @@ class Portal(http.server.BaseHTTPRequestHandler):
         fields = dict(p.split('=', 1) for p in raw.split('&') if '=' in p)
         with lock: stats['logins'] += 1
         calls = stats['calls']
+        auth_ok = AUTH_CODE in ('2-', '2') or (AUTH_CODE in ('128-2-', '128-2', '2-128-', '2-128') and os.getenv('FORT_MODE2', '') != '4')
         # The page's save(): setsctime() (login/abc) right before; the fields of its getLoginData() for "2-".
-        ok = (list(fields) == ['loginRandom', 'username', 'pwd', 'flag', 'codeInclude'] and fields['flag'] == '2' and fields['codeInclude'] == ''
+        ok = (auth_ok and list(fields) == ['loginRandom', 'username', 'pwd', 'flag', 'codeInclude'] and fields['flag'] == '2' and fields['codeInclude'] == ''
               and fields['username'] == USER and fields['pwd'] == sm3(PASSWORD) and stats['userCodes'][-1:] == [USER]
               and calls[-2:-1] == ['POST login/abc'] and FAIL != 'password')
         if not ok:
             return self.json({'fortPasswordStrategy': {'fortPeriod': '90'}, 'errorList': [{'error': '用户名或密码错误！'}], 'success': 'success', 'userAccount': fields.get('username', ''), 'fortForbiddenCharacter': []})
-        rotated = secrets.token_hex(16)
+        rotated = secrets.token_hex(32 if COOKIE_NO_PATH else 16)
         with lock: session.update(logged=True, access='access-1', action='action-1', cookie=rotated, form=raw)
         answer = {'fortPasswordStrategy': POLICY, 'errorList': [], 'success': 'success', 'userAccount': USER, 'fortForbiddenCharacter': [{'fortForbiddenCharacterValue': ' forbidden '}],
                   'accessToken': 'access-1', 'actionToken': 'action-1'}
@@ -346,7 +406,8 @@ class Portal(http.server.BaseHTTPRequestHandler):
         if FAIL == 'admin-ip': answer.update(codeInclude1='2', fortAdminIp='不允许从这个地址登录')
         if FAIL == 'no-error-list': del answer['errorList']
         if FAIL == 'code-object': answer['codeInclude'] = {}
-        return self.json(answer, headers={'Set-Cookie': f'FORTSESSIONID={rotated}; Path=/fort; HttpOnly'})
+        set_cookie = f'FORTSESSIONID={rotated}; Max-Age=1800; Secure; HttpOnly' if COOKIE_NO_PATH else f'FORTSESSIONID={rotated}; Path=/fort; HttpOnly'
+        return self.json(answer, headers={'Set-Cookie': set_cookie})
     def t_login_setSeesionPwd(self, form, q, raw): return self.json({'changePwdFlag': 'false'})
     def t_login_isWarn(self, form, q, raw):
         with lock: stats['calls'].append('isWarn:' + ('form' if raw == session['form'] else 'other'))
@@ -365,7 +426,7 @@ class Portal(http.server.BaseHTTPRequestHandler):
         fields = dict(p.split('=', 1) for p in raw.split('&') if '=' in p)
         order = (['fortSsoVoQuery.fortResoureceId', 'fortSsoVoQuery.fortAccountId', 'fortSsoVoQuery.fortOperationsProtocolId', 'fortSsoVoQuery.fortIp', 'selectResourceIp', 'fortSsoVoQuery.fortClientToolId']
                  if files else ['fortSsoVoQuery.fortResoureceId', 'fortSsoVoQuery.fortAccountId', 'fortSsoVoQuery.fortIp', 'fortSsoVoQuery.fortOperationsProtocolId', 'selectResourceIp', 'fortSsoVoQuery.clientId'])
-        if list(fields) != order + ['ssoPwd', 'ssoAccount', 'vip'] or fields['vip'] != VIP or stats['calls'][-2:-1] != ['POST equipment/get_super_ip']:
+        if list(fields) != order + ['ssoPwd', 'ssoAccount', 'vip'] or fields['vip'] != CLEAN_VIP or stats['calls'][-2:-1] != ['POST equipment/get_super_ip']:
             return self.json({'errorMessage': '字段不对'})
         if FAIL == 'no-sso': return self.json({'errorMessage': '没有可用的授权'})
         resource = next((a for a in ASSETS if a['fortResourceId'] == fields.get('fortSsoVoQuery.fortResoureceId')), None)
@@ -390,7 +451,7 @@ class Portal(http.server.BaseHTTPRequestHandler):
         if not self.need(): return
         if form.get('fortIp') != '127.0.0.1' or form.get('accountId', '')[:3] not in ('acc', 'dom', 'ads'): return self.json({'errorMessage': 'is_no_pass'})
         with lock: stats['noPass'].append(form['accountId'])
-        return self.json({'isNoPass': NO_PASS, 'userLoginMethod': LOGIN_METHOD})
+        return self.json({'isNoPass': NO_PASS, 'userLoginMethod': None if os.getenv('FORT_LOGIN_METHOD') == 'null' else LOGIN_METHOD})
     # ---- the tenantless portal's remote desktops ----
     def t_sso_get_rdp_version(self, form, q, raw):
         if not self.need(): return
@@ -417,7 +478,7 @@ class Portal(http.server.BaseHTTPRequestHandler):
         fields = dict(p.split('=', 1) for p in raw.split('&') if '=' in p)
         if fields.get('fortSsoVoQuery.fortClientToolId') == '1000000000023': return self.vnc_graphic(fields)
         resource = next((a for a in ASSETS if a['fortResourceId'] == fields.get('fortSsoVoQuery.fortResoureceId')), None)
-        if resource is None or resource['fortResourceTypeId'] != WINDOWS or fields.get('fortSsoVoQuery.fortIp') != '127.0.0.1' or fields.get('selectResourceIp') != resource['fortResourceIp']:
+        if resource is None or not is_windows(resource) or fields.get('fortSsoVoQuery.fortIp') != '127.0.0.1' or fields.get('selectResourceIp') != resource['fortResourceIp']:
             return self.json({'errorMessage': '资源不对'})
         account = fields.get('fortSsoVoQuery.fortAccountId', '')
         names = accounts_of(resource)
@@ -434,7 +495,7 @@ class Portal(http.server.BaseHTTPRequestHandler):
         if calls[start:] != expected or stats['rdpVersions'] == 0: return self.json({'errorMessage': '顺序不对'})
         if name == '$aduser' and not typed and not ad_login(): return self.json({'errorMessage': '$aduser 不该发出'})
         common = ['fortSsoVoQuery.fortResoureceId', 'fortSsoVoQuery.fortAccountId', 'fortSsoVoQuery.fortIp', 'fortSsoVoQuery.fortClientToolId', 'fortSsoVoQuery.clientId']
-        if fields.get('fortSsoVoQuery.fortClientToolId') != '1000000000007' or fields.get('fortSsoVoQuery.clientId') != '1000000000007' or fields.get('vip') != VIP:
+        if fields.get('fortSsoVoQuery.fortClientToolId') != '1000000000007' or fields.get('fortSsoVoQuery.clientId') != '1000000000007' or fields.get('vip') != CLEAN_VIP:
             return self.json({'errorMessage': '客户端不对'})
         if typed:
             # getSsoVncData, as recorded.
@@ -456,7 +517,7 @@ class Portal(http.server.BaseHTTPRequestHandler):
                 return self.json({'errorMessage': '字段不对'})
         with lock: stats['desktops'].append({'resource': resource['fortResourceName'], 'account': account, 'typed': typed, 'resolution': fields['fortSsoVoQuery.resolution']})
         target = resource['fortResourceIp'] + (' x' if FAIL == 'rdp-target' else '')
-        return self.json({'fortSsoVoQuery': {'sid': SID, 'subSid': None, 'fortResoureceId': resource['fortResourceId'], 'fortResourceName': resource['fortResourceName'], 'fortResourceTypeId': WINDOWS,
+        return self.json({'fortSsoVoQuery': {'sid': SID, 'subSid': None, 'fortResoureceId': resource['fortResourceId'], 'fortResourceName': resource['fortResourceName'], 'fortResourceTypeId': resource['fortResourceTypeId'],
                                              'fortResourceIp': target, 'fortOperationsProtocolId': '1000000000002' if FAIL == 'rdp-protocol' else '1000000000008',
                                              'fortOperationsProtocolName': 'RDP', 'fortOperationsProtocolPort': '3389', 'fortAccountId': account, 'fortAccountName': name,
                                              'fortAccountPassword': '', 'fortIp': '127.0.0.1', 'fortRdpConsole': None}, 'success': 'success'})
@@ -464,7 +525,7 @@ class Portal(http.server.BaseHTTPRequestHandler):
     def vnc_graphic(self, fields):
         """The page's getSsoVncData from its "vnc" client, as recorded 2026-12-02 on a Linux machine."""
         resource = next((a for a in ASSETS if a['fortResourceId'] == fields.get('fortSsoVoQuery.fortResoureceId')), None)
-        if (resource is None or not VNC or resource['fortResourceTypeId'] == WINDOWS or fields.get('fortSsoVoQuery.fortIp') != '127.0.0.1'
+        if (resource is None or not VNC or is_windows(resource) or fields.get('fortSsoVoQuery.fortIp') != '127.0.0.1'
                 or fields.get('selectResourceIp') != resource['fortResourceIp']):
             return self.json({'errorMessage': '资源不对'})
         account = fields.get('fortSsoVoQuery.fortAccountId', '')
@@ -481,7 +542,7 @@ class Portal(http.server.BaseHTTPRequestHandler):
             return self.json({'errorMessage': '顺序不对'})
         common = ['fortSsoVoQuery.fortResoureceId', 'fortSsoVoQuery.fortAccountId', 'fortSsoVoQuery.fortIp', 'fortSsoVoQuery.fortClientToolId', 'fortSsoVoQuery.clientId']
         if (list(fields) != common + ['ssoPwd', 'ssoAccount', 'selectResourceIp', 'isConsole', 'vip', 'fortSsoVoQuery.resolution'] or fields['isConsole'] != '0'
-                or fields['fortSsoVoQuery.clientId'] != '1000000000023' or fields['vip'] != VIP):
+                or fields['fortSsoVoQuery.clientId'] != '1000000000023' or fields['vip'] != CLEAN_VIP):
             return self.json({'errorMessage': '字段不对'})
         width, _, height = fields['fortSsoVoQuery.resolution'].partition('*')
         if not (width.isdigit() and height.isdigit()): return self.json({'errorMessage': '分辨率不对'})
@@ -531,7 +592,8 @@ class Portal(http.server.BaseHTTPRequestHandler):
                           'pageSum': str(max(1, -(-len(rows) // size))), 'list': page, 'hasPageUp': str(index > 1).lower(), 'hasPageDown': str(index * size < len(rows)).lower(), 'offSite': '0'}, 'success': 'success'})
     def p_sso_get_operator_client_by_resource(self, form, q, raw):
         if not self.need(): return
-        if form.get('fortSsoClientToolQuery.fortResourceTypeId') == WINDOWS:
+        resource = next((a for a in ASSETS if a['fortResourceId'] == form.get('fortSsoClientToolQuery.fortResoureceId')), None)
+        if form.get('fortSsoClientToolQuery.fortResourceTypeId') in WINDOWS_TYPES or (resource is not None and is_windows(resource)):
             # As recorded for a Windows machine.
             protocols = 'protoco:1000000000004:FTP' if FAIL == 'no-rdp' else 'protoco:1000000000004:FTP|protoco:1000000000008:RDP'
             return self.json({'success': 'success', 'client': [{'fortProtocolClient': '1000000000007:rdp', 'fortOperationsProtocol': protocols}], 'ssoUrgent': None, 'ssoAuditEmergency': '0'})

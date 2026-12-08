@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 using System.Windows.Input;
 using Avalonia.Threading;
 using Forterm.Core;
@@ -276,6 +277,20 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
     static bool SamePortal(string a, string b) =>
         Uri.TryCreate(a, UriKind.Absolute, out var x) && Uri.TryCreate(b, UriKind.Absolute, out var y) && x.Scheme == y.Scheme && string.Equals(x.Host, y.Host, StringComparison.OrdinalIgnoreCase) && x.Port == y.Port;
 
+    internal static string NormalizePortalUrl(string raw)
+    {
+        string s = raw.Trim();
+        if (s.Length == 0 || s[0] is '/' or '\\') return s;
+        if (Regex.IsMatch(s, @"^[A-Za-z][A-Za-z0-9+.-]*://", RegexOptions.CultureInvariant)) return s;
+        if (Regex.IsMatch(s, @"^(?:https?|ftps?|sftp|ssh|telnet|rdp|vnc|wss?|file|javascript|data|vbscript|mailto|about|blob|isomp|ssodb):", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+            return s;
+        int cut = s.IndexOfAny(['/', '?', '#']);
+        string head = cut >= 0 ? s[..cut] : s;
+        if (!head.StartsWith('[') && Regex.IsMatch(head, @"^[A-Za-z][A-Za-z0-9+.-]*:(?![0-9]{1,5}\z)", RegexOptions.CultureInvariant))
+            return s;
+        return "https://" + s;
+    }
+
     /// <summary>Secrets go to the OS credential store first; the metadata is written after.</summary>
     async Task SaveAsync()
     {
@@ -294,16 +309,17 @@ public sealed class AccountsViewModel : ObservableObject, IDisposable
                 newSeed = configuration.Secret;
                 parameters = configuration.Parameters;
             }
+            string normalizedUrl = NormalizePortalUrl(EditUrl);
             var account = (existing ?? new BastionAccount()) with
             {
                 Vendor = kind.Vendor,
                 Name = EditName.Trim(),
-                PortalUrl = EditUrl.Trim(),
+                PortalUrl = normalizedUrl,
                 // Unchecked "租户" or a vendor without tenants: whatever was typed before is not kept.
                 TenantName = EditNeedsTenant ? EditTenant.Trim() : "",
                 // Another portal (or vendor): what was chosen for the old machines goes; the certificate was the old address's.
-                Choices = existing != null && (!SamePortal(existing.PortalUrl, EditUrl.Trim()) || existing.Vendor != kind.Vendor) ? new Dictionary<string, string>() : existing?.Choices ?? new Dictionary<string, string>(),
-                CertificatePin = existing != null && !SamePortal(existing.PortalUrl, EditUrl.Trim()) ? "" : existing?.CertificatePin ?? "",
+                Choices = existing != null && (!SamePortal(existing.PortalUrl, normalizedUrl) || existing.Vendor != kind.Vendor) ? new Dictionary<string, string>() : existing?.Choices ?? new Dictionary<string, string>(),
+                CertificatePin = existing != null && !SamePortal(existing.PortalUrl, normalizedUrl) ? "" : existing?.CertificatePin ?? "",
                 Username = EditUser.Trim(),
                 Note = EditNote.Trim(),
                 Algorithm = parameters.Algorithm,

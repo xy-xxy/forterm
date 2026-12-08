@@ -1,4 +1,6 @@
 #pragma warning disable xUnit1051
+using System.Net;
+using System.Net.Security;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -512,8 +514,7 @@ public sealed class YabPortalTests
 
         var stats = yab.Stats();
         AssertCleanStats(stats);
-        if (mustLogoutHalfSession)
-            Assert.Equal(1, stats.GetProperty("logouts").GetInt32());
+        Assert.Equal(mustLogoutHalfSession ? 1 : 0, stats.GetProperty("logouts").GetInt32());
     }
 
     [Theory]
@@ -633,5 +634,319 @@ public sealed class YabPortalTests
             AssertCleanStats(yab.Stats());
         }
         finally { AppLock.ForgetForTest(); }
+    }
+
+    sealed class SkewedTimeProvider(TimeSpan offset) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow + offset;
+    }
+
+    [Fact]
+    public async Task ConfigHttp400NonceFallbackUsesServerDateAndIgnoresClientLanguageCookieOnRefusal()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        // Local clock skewed by -30 minutes (far outside the fixture's 120s replay window), proving LoginAsync
+        // seeds timestamp from the HTTP 400 Date response header and later updates from heartCount.timestamp.
+        var skewedClock = new SkewedTimeProvider(TimeSpan.FromMinutes(-30));
+
+        // 1. Strict gateway requiring timestamp + nonce on initial authService/config: 400 -> retry with Date + nonce -> 3-step login -> list -> logout.
+        using (var yab = LoopbackFixture.Yab(new Dictionary<string, string> { ["YAB_REQUIRE_CONFIG_NONCE"] = "1" }))
+        using (var portal = new YabPortal(new Uri($"https://127.0.0.1:{yab.Port}/"), yab.Fingerprint, skewedClock))
+        {
+            await portal.LoginAsync("", User, Password, NoCode, cts.Token);
+            Assert.True(portal.IsSignedIn);
+            var page = await portal.ListAsync("synthetic-rdp-03", 1, 10, cts.Token);
+            var asset = Assert.Single(page.Assets);
+            var desk = await portal.OpenDesktopAsync(asset, asset.Accounts.Single(a => a.Name == "AutoAdmin"), "1600*900", NoQuestion, cts.Token);
+            DecryptSsodb(desk.ClientAddress);
+            await portal.LogoutAsync(cts.Token);
+
+            var stats = yab.Stats();
+            AssertCleanStats(stats);
+            Assert.Equal(1, stats.GetProperty("configNonceRejects").GetInt32());
+            Assert.Equal(1, stats.GetProperty("logins").GetInt32());
+            Assert.Equal(1, stats.GetProperty("logouts").GetInt32());
+            var calls = stats.GetProperty("calls").EnumerateArray().Select(c => c.GetString()!).ToArray();
+            Assert.Equal(
+                [
+                    "POST /3.0/authService/config",
+                    "POST /3.0/authService/config",
+                    "POST /3.0/authService/login",
+                    "POST /3.0/authService/config",
+                    "POST /3.0/hostOpsService/hostOpsList",
+                    "POST /3.0/hostOpsService/hostWebOpsConfigLoadDetail",
+                    "POST /3.0/hostOpsService/loginResource",
+                    "POST /3.0/profileService/logout",
+                ],
+                calls);
+        }
+
+        // 2. Login rejected without server session cookie (only client YAB_LANGUAGE=1 exists): must NOT send logout.
+        using (var yab = LoopbackFixture.Yab(new Dictionary<string, string>
+               {
+                   ["YAB_REQUIRE_CONFIG_NONCE"] = "1",
+                   ["YAB_FAIL"] = "need-verify",
+               }))
+        using (var portal = new YabPortal(new Uri($"https://127.0.0.1:{yab.Port}/"), yab.Fingerprint, skewedClock))
+        {
+            var ex = await Assert.ThrowsAsync<FortPortalException>(() => portal.LoginAsync("", User, Password, NoCode, cts.Token));
+            Assert.Contains("图形验证码", ex.Message, StringComparison.Ordinal);
+            Assert.False(portal.IsSignedIn);
+            await portal.LogoutAsync(cts.Token);
+
+            var stats = yab.Stats();
+            AssertCleanStats(stats);
+            Assert.Equal(1, stats.GetProperty("configNonceRejects").GetInt32());
+            Assert.Equal(0, stats.GetProperty("logouts").GetInt32());
+            Assert.DoesNotContain(stats.GetProperty("calls").EnumerateArray().Select(c => c.GetString()!),
+                c => c.Contains("logout", StringComparison.Ordinal));
+        }
+
+        // 3. Login rejected AFTER server sets YAB_AUTH_TOKEN cookie (with '; ;' empty segment): must capture cookie and send logout.
+        using (var yab = LoopbackFixture.Yab(new Dictionary<string, string>
+               {
+                   ["YAB_REQUIRE_CONFIG_NONCE"] = "1",
+                   ["YAB_FAIL"] = "cookie-only-edit-pwd",
+               }))
+        using (var portal = new YabPortal(new Uri($"https://127.0.0.1:{yab.Port}/"), yab.Fingerprint, skewedClock))
+        {
+            var ex = await Assert.ThrowsAsync<FortPortalException>(() => portal.LoginAsync("", User, Password, NoCode, cts.Token));
+            Assert.Contains("先修改密码", ex.Message, StringComparison.Ordinal);
+            Assert.False(portal.IsSignedIn);
+
+            var stats = yab.Stats();
+            AssertCleanStats(stats);
+            Assert.Equal(1, stats.GetProperty("configNonceRejects").GetInt32());
+            Assert.Equal(1, stats.GetProperty("logouts").GetInt32());
+        }
+
+        // 4. First config returns 400 + Date, retry returns 200 WITHOUT heartCount.timestamp: must throw missing-timestamp and NOT leave dirty hasTimestamp.
+        using (var yab = LoopbackFixture.Yab(new Dictionary<string, string>
+               {
+                   ["YAB_REQUIRE_CONFIG_NONCE"] = "1",
+                   ["YAB_FAIL"] = "config-no-timestamp",
+               }))
+        using (var portal = new YabPortal(new Uri($"https://127.0.0.1:{yab.Port}/"), yab.Fingerprint, skewedClock))
+        {
+            var ex = await Assert.ThrowsAsync<FortPortalException>(() => portal.LoginAsync("", User, Password, NoCode, cts.Token));
+            Assert.Equal("堡垒机没有返回服务器时间戳", ex.Message);
+            Assert.False(portal.HasServerTimestamp);
+            Assert.False(portal.IsSignedIn);
+
+            var stats = yab.Stats();
+            AssertCleanStats(stats);
+            Assert.Equal(1, stats.GetProperty("configNonceRejects").GetInt32());
+            Assert.Equal(0, stats.GetProperty("logouts").GetInt32());
+            var calls = stats.GetProperty("calls").EnumerateArray().Select(c => c.GetString()!).ToArray();
+            Assert.Equal(["POST /3.0/authService/config", "POST /3.0/authService/config"], calls);
+        }
+    }
+
+    [Fact]
+    public async Task OriginRefererHeadersAndCookieDeletionOrRotationHandleEdgeCasesCleanly()
+    {
+        // 1. Verify Origin and Referer across default :443, custom :8443, IPv6, and IDN Punycode hosts (no network traffic).
+        using (var p443 = new YabPortal(new Uri("https://198.51.100.10:443/login/index.html"), null))
+        {
+            Assert.Equal("https://198.51.100.10", p443.OriginHeader);
+            Assert.Equal("https://198.51.100.10/", p443.RefererHeader);
+        }
+        using (var p8443 = new YabPortal(new Uri("https://198.51.100.10:8443/portal"), null))
+        {
+            Assert.Equal("https://198.51.100.10:8443", p8443.OriginHeader);
+            Assert.Equal("https://198.51.100.10:8443/", p8443.RefererHeader);
+        }
+        using (var ipv6Default = new YabPortal(new Uri("https://[2001:db8::1]/"), null))
+        {
+            Assert.Equal("https://[2001:db8::1]", ipv6Default.OriginHeader);
+            Assert.Equal("https://[2001:db8::1]/", ipv6Default.RefererHeader);
+        }
+        using (var ipv6Custom = new YabPortal(new Uri("https://[2001:db8::1]:8443/sub"), null))
+        {
+            Assert.Equal("https://[2001:db8::1]:8443", ipv6Custom.OriginHeader);
+            Assert.Equal("https://[2001:db8::1]:8443/", ipv6Custom.RefererHeader);
+        }
+        using (var idn = new YabPortal(new Uri("https://堡垒机.example:8443/sub"), null))
+        {
+            string punycodeHost = new System.Globalization.IdnMapping().GetAscii("堡垒机.example");
+            Assert.All(idn.OriginHeader, c => Assert.True(char.IsAscii(c)));
+            Assert.All(idn.RefererHeader, c => Assert.True(char.IsAscii(c)));
+            Assert.Equal($"https://{punycodeHost}:8443", idn.OriginHeader);
+            Assert.Equal($"https://{punycodeHost}:8443/", idn.RefererHeader);
+        }
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        // 2. Deletion Set-Cookie headers (Expires=1970 or Max-Age=0; ; Secure) must NEVER resurrect YAB_AUTH_TOKEN or trigger logout.
+        foreach (string deleteMode in new[] { "login-delete-cookie-expires", "login-delete-cookie-maxage" })
+        {
+            using var yab = LoopbackFixture.Yab(new Dictionary<string, string> { ["YAB_FAIL"] = deleteMode });
+            using var portal = new YabPortal(new Uri($"https://127.0.0.1:{yab.Port}/"), yab.Fingerprint);
+            var ex = await Assert.ThrowsAsync<FortPortalException>(() => portal.LoginAsync("", User, Password, NoCode, cts.Token));
+            Assert.Contains("图形验证码", ex.Message, StringComparison.Ordinal);
+            Assert.False(portal.IsSignedIn);
+
+            var stats = yab.Stats();
+            AssertCleanStats(stats);
+            Assert.Equal(0, stats.GetProperty("logouts").GetInt32());
+        }
+
+        // 3. Set-Cookie with '; ;' BEFORE Path=/ and repeated Login -> List -> Logout cycles on one instance must never send duplicate cookies.
+        using (var yab = LoopbackFixture.Yab(new Dictionary<string, string> { ["YAB_FAIL"] = "login-semi-before-path" }))
+        using (var portal = new YabPortal(new Uri($"https://127.0.0.1:{yab.Port}/"), yab.Fingerprint))
+        {
+            for (int round = 0; round < 2; round++)
+            {
+                await portal.LoginAsync("", User, Password, NoCode, cts.Token);
+                Assert.True(portal.IsSignedIn);
+                var page = await portal.ListAsync("", 1, 20, cts.Token);
+                Assert.Equal(23, page.Total);
+                await portal.LogoutAsync(cts.Token);
+                Assert.False(portal.IsSignedIn);
+                Assert.False(portal.HasServerTimestamp);
+            }
+
+            var stats = yab.Stats();
+            AssertCleanStats(stats);
+            Assert.Equal(2, stats.GetProperty("logins").GetInt32());
+            Assert.Equal(2, stats.GetProperty("logouts").GetInt32());
+        }
+    }
+
+    [Fact]
+    public async Task PersistentHttp400ReportsStepAndRedactedReasonWithoutLeakingSecrets()
+    {
+        // 1. Direct sanitization unit checks on CleanHttpHint: URLs, non-http URIs, IPv4/IPv6, short kv secrets, HTML-encoded tags, non-backtracking '<', surrogates, and 80-char cap.
+        string sanitized = YabPortal.CleanHttpHint(
+            "  Missing\r\nheader\0 at https://198.51.100.42:8443/3.0/authService/login?k=Secret123 from 节点198.51.100.99:443 tok: AbCdEfGh_1234-5678+/=XYZ  ");
+        Assert.Equal("Missing header at … from 节点… tok: …", sanitized);
+        Assert.DoesNotContain("198.51.100", sanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain("https://", sanitized, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("AbCdEfGh", sanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain("Secret", sanitized, StringComparison.Ordinal);
+
+        string ipv6AndSchemes = YabPortal.CleanHttpHint(
+            "12:34:56 gateway [2001:db8::1]:8443 upstream 2001:0db8:85a3:0000:0000:8a2e:0370:7334 link fe80::1%eth0 lo ::1 v4map ::ffff:198.51.100.7 uri ssodb://SecTok wss://198.51.100.9/ws");
+        Assert.StartsWith("12:34:56 gateway … upstream … link … lo … v4map … uri … …", ipv6AndSchemes, StringComparison.Ordinal);
+        Assert.DoesNotContain("2001", ipv6AndSchemes, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("fe80", ipv6AndSchemes, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("::1", ipv6AndSchemes, StringComparison.Ordinal);
+        Assert.DoesNotContain("198.51.100", ipv6AndSchemes, StringComparison.Ordinal);
+        Assert.DoesNotContain("ssodb://", ipv6AndSchemes, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("wss://", ipv6AndSchemes, StringComparison.OrdinalIgnoreCase);
+
+        string kvAndHtml = YabPortal.CleanHttpHint(
+            "&lt;script&gt;bad&lt;/script&gt;&lt;b&gt;校验失败&lt;/b&gt; monkey=1 pwd=Secret12 Authorization: Bearer Short9 参数code=654321");
+        Assert.Equal("bad 校验失败 monkey=1 … … 参数…", kvAndHtml);
+        Assert.DoesNotContain("<", kvAndHtml, StringComparison.Ordinal);
+        Assert.DoesNotContain(">", kvAndHtml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Secret12", kvAndHtml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Short9", kvAndHtml, StringComparison.Ordinal);
+        Assert.DoesNotContain("654321", kvAndHtml, StringComparison.Ordinal);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        string manyAngles = YabPortal.CleanHttpHint(new string('<', 4096) + "Bad Request");
+        sw.Stop();
+        Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(200), $"Expected linear-time scan, took {sw.Elapsed.TotalMilliseconds:F1} ms.");
+        Assert.Equal(80, manyAngles.Length);
+        Assert.EndsWith("…", manyAngles, StringComparison.Ordinal);
+
+        for (int prefixLen = 76; prefixLen <= 80; prefixLen++)
+        {
+            string emojiBoundary = YabPortal.CleanHttpHint(new string('中', prefixLen) + "🔒🔒🔒");
+            Assert.True(emojiBoundary.Length <= 80, $"Expected <= 80 chars, got {emojiBoundary.Length}.");
+            Assert.EndsWith("…", emojiBoundary, StringComparison.Ordinal);
+            for (int i = 0; i < emojiBoundary.Length; i++)
+            {
+                if (char.IsHighSurrogate(emojiBoundary[i]))
+                {
+                    Assert.True(i + 1 < emojiBoundary.Length && char.IsLowSurrogate(emojiBoundary[i + 1]), "Found lone high surrogate.");
+                    i++;
+                }
+                else
+                {
+                    Assert.False(char.IsLowSurrogate(emojiBoundary[i]), "Found lone low surrogate.");
+                }
+            }
+        }
+
+        string longHint = YabPortal.CleanHttpHint(string.Join(' ', Enumerable.Repeat("参数校验未通过", 20)));
+        Assert.True(longHint.Length <= 80, $"Expected <= 80 chars, got {longHint.Length}.");
+        Assert.EndsWith("…", longHint, StringComparison.Ordinal);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        // 2. Persistent HTTP 400 BOM-prefixed JSON on authService/login with sensitive URL, IPv4, short pwd, and long token.
+        using (var yab = LoopbackFixture.Yab(new Dictionary<string, string> { ["YAB_FAIL"] = "login-http-400" }))
+        using (var portal = new YabPortal(new Uri($"https://127.0.0.1:{yab.Port}/"), yab.Fingerprint))
+        {
+            var ex = await Assert.ThrowsAsync<FortPortalException>(() => portal.LoginAsync("", User, Password, NoCode, cts.Token));
+            Assert.Equal(400, ex.Status);
+            Assert.StartsWith("堡垒机网页返回 HTTP 400（提交登录：Missing header", ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("198.51.100", ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("https://", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("authService", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("Secret12", ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("AbCdEfGh", ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("SecretToken", ex.Message, StringComparison.Ordinal);
+
+            var stats = yab.Stats();
+            AssertCleanStats(stats);
+            Assert.Equal(0, stats.GetProperty("logouts").GetInt32());
+        }
+
+        // 3. Persistent HTTP 400 HTML (<title>) on authService/config: retries exactly once, leaves HasServerTimestamp false, and surfaces redacted title + step.
+        using (var yab = LoopbackFixture.Yab(new Dictionary<string, string> { ["YAB_FAIL"] = "config-http-400-html" }))
+        using (var portal = new YabPortal(new Uri($"https://127.0.0.1:{yab.Port}/"), yab.Fingerprint))
+        {
+            var ex = await Assert.ThrowsAsync<FortPortalException>(() => portal.LoginAsync("", User, Password, NoCode, cts.Token));
+            Assert.Equal(400, ex.Status);
+            Assert.False(portal.HasServerTimestamp);
+            Assert.StartsWith("堡垒机网页返回 HTTP 400（读取登录配置：400 Bad Request - Gateway", ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("198.51.100", ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("https://", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("sec_tok_", ex.Message, StringComparison.Ordinal);
+
+            var stats = yab.Stats();
+            AssertCleanStats(stats);
+            var calls = stats.GetProperty("calls").EnumerateArray().Select(c => c.GetString()!).ToArray();
+            Assert.Equal(["POST /3.0/authService/config", "POST /3.0/authService/config"], calls);
+            Assert.Equal(0, stats.GetProperty("logouts").GetInt32());
+        }
+
+        // 4. Verify the fixture itself strictly enforces every browser header, YAB_LANGUAGE=1 cookie, and no duplicate cookies with HTTP 400.
+        using (var yab = LoopbackFixture.Yab())
+        {
+            string origin = $"https://127.0.0.1:{yab.Port}";
+            string referer = $"https://127.0.0.1:{yab.Port}/";
+            string[] omittedItems = ["Origin", "Referer", "Accept", "Accept-Language", "Content-Type", "Cookie", "DuplicateCookie", "User-Agent"];
+            foreach (string omit in omittedItems)
+            {
+                using var handler = new SocketsHttpHandler
+                {
+                    UseCookies = false,
+                    SslOptions = new SslClientAuthenticationOptions { RemoteCertificateValidationCallback = (_, _, _, _) => true },
+                };
+                using var rawHttp = new HttpClient(handler);
+                using var req = new HttpRequestMessage(HttpMethod.Post, new Uri($"https://127.0.0.1:{yab.Port}/3.0/authService/config"));
+                if (omit != "Origin") req.Headers.TryAddWithoutValidation("Origin", origin);
+                if (omit != "Referer") req.Headers.TryAddWithoutValidation("Referer", referer);
+                if (omit != "Accept") req.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
+                if (omit != "Accept-Language") req.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9");
+                if (omit == "DuplicateCookie")
+                    req.Headers.TryAddWithoutValidation("Cookie", "YAB_LANGUAGE=1; YAB_AUTH_TOKEN=first; YAB_AUTH_TOKEN=second");
+                else if (omit != "Cookie")
+                    req.Headers.TryAddWithoutValidation("Cookie", "YAB_LANGUAGE=1");
+                if (omit != "User-Agent") req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+                var body = new ByteArrayContent("{\"c\":{},\"b\":{}}"u8.ToArray());
+                body.Headers.TryAddWithoutValidation("Content-Type",
+                    omit == "Content-Type" ? "application/json; charset=utf-8" : "application/json;charset=UTF-8");
+                req.Content = body;
+
+                using var resp = await rawHttp.SendAsync(req, cts.Token);
+                Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+            }
+            Assert.Equal(omittedItems.Length, yab.Stats().GetProperty("badHeaders").GetArrayLength());
+        }
     }
 }

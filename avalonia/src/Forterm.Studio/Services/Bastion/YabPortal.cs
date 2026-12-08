@@ -1,11 +1,11 @@
 using System.Globalization;
 using System.Net;
-using System.Net.Http.Headers;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Forterm.Studio.Services.Bastion;
 
@@ -15,7 +15,30 @@ namespace Forterm.Studio.Services.Bastion;
 public sealed class YabPortal : IBastionPortal
 {
     const int MaxResponseBytes = 8 * 1024 * 1024;
+    const int MaxErrorBytes = 8192;
+    const int MaxHintInputChars = 4096;
+    const string LanguageCookieName = "YAB_LANGUAGE";
+    const string AuthTokenCookieName = "YAB_AUTH_TOKEN";
+    const string BrowserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+    static readonly TimeSpan RegexBudget = TimeSpan.FromMilliseconds(250);
     static readonly JsonSerializerOptions WireJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    static readonly Regex HtmlTitleRegex = new(@"<title\b[^<>]*>(.*?)</title>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, RegexBudget);
+    static readonly Regex HtmlTagRegex = new(@"<[^<>]*>", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, RegexBudget);
+    static readonly Regex UriSchemeRegex = new(@"[a-zA-Z][a-zA-Z0-9+.-]{1,15}://\S+", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, RegexBudget);
+    static readonly Regex BracketedIpv6Regex = new(@"\[[0-9a-fA-F:%._-]{2,64}\](?::\d{1,5})?", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, RegexBudget);
+    static readonly Regex PlainIpv6Regex = new(
+        @"(?:(?:[0-9a-fA-F]{1,4}:){6}(?:[0-9a-fA-F]{1,4}:[0-9a-fA-F]{1,4}|(?:\d{1,3}\.){3}\d{1,3})|[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6}::(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6})?|::(?:[fF]{4}:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6}))(?:%[0-9a-zA-Z._-]{1,16})?",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking,
+        RegexBudget);
+    static readonly Regex Ipv4Regex = new(@"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?!\d)", RegexOptions.CultureInvariant, RegexBudget);
+    static readonly Regex KvSecretRegex = new(
+        @"(?<prefix>^|[^A-Za-z0-9_])(?:pwd|pass(?:word)?|secret|token|ticket|sid|cookie|auth(?:orization)?|session(?:id)?|key|code|vcode|nonce)\s*[:=]\s*(?:Bearer\s+)?\S+",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking,
+        RegexBudget);
+    static readonly Regex BearerRegex = new(@"(?<prefix>^|[^A-Za-z0-9_])Bearer\s+\S+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, RegexBudget);
+    static readonly Regex LongTokenRegex = new(@"[A-Za-z0-9+/=_-]{16,}", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, RegexBudget);
+    static readonly Regex MultiEllipsisRegex = new(@"…{2,}", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, RegexBudget);
 
     sealed record SeenCertificate(string Fingerprint, string Subject, DateTime NotAfter, SslPolicyErrors Errors);
 
@@ -26,6 +49,7 @@ public sealed class YabPortal : IBastionPortal
     readonly TimeProvider time;
     readonly SemaphoreSlim gate = new(1, 1);
     volatile SeenCertificate? seen;
+    DateTimeOffset? lastResponseDate;
     long serverTimestampMs, localTimestampMs;
     bool hasTimestamp;
     bool encryptEnabled = true;
@@ -37,23 +61,33 @@ public sealed class YabPortal : IBastionPortal
     {
         ArgumentNullException.ThrowIfNull(portal);
         if (portal.Scheme != Uri.UriSchemeHttps) throw new FortPortalException("堡垒机网页地址必须是 https://");
-        baseUri = new UriBuilder(portal.Scheme, portal.Host, portal.Port, "/").Uri;
+        baseUri = new UriBuilder(portal.Scheme, portal.IdnHost, portal.Port, "/").Uri;
+        string origin = baseUri.GetLeftPart(UriPartial.Authority);
+        string referer = baseUri.AbsoluteUri;
         pinned = string.IsNullOrWhiteSpace(pinnedFingerprint) ? null : pinnedFingerprint.Trim().ToLowerInvariant();
         this.time = time ?? TimeProvider.System;
+        EnsureLanguageCookie();
         var handler = new SocketsHttpHandler
         {
             CookieContainer = cookies,
             UseCookies = true,
             AllowAutoRedirect = false,
-            AutomaticDecompression = DecompressionMethods.All,
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
             ConnectTimeout = TimeSpan.FromSeconds(15),
             SslOptions = new SslClientAuthenticationOptions { RemoteCertificateValidationCallback = Check },
         };
         http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
-        http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("Forterm-Studio", StudioPaths.Version.Replace(' ', '-')));
+        http.DefaultRequestHeaders.TryAddWithoutValidation("Origin", origin);
+        http.DefaultRequestHeaders.TryAddWithoutValidation("Referer", referer);
+        http.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
+        http.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9");
+        http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
     }
 
     public bool IsSignedIn => signedIn;
+    internal bool HasServerTimestamp => hasTimestamp;
+    internal string OriginHeader => http.DefaultRequestHeaders.TryGetValues("Origin", out var v) ? v.Single() : "";
+    internal string RefererHeader => http.DefaultRequestHeaders.TryGetValues("Referer", out var v) ? v.Single() : "";
 
     bool Check(object sender, X509Certificate? certificate, X509Chain? chain, SslPolicyErrors errors)
     {
@@ -65,12 +99,123 @@ public sealed class YabPortal : IBastionPortal
         return pinned != null && string.Equals(fp, pinned, StringComparison.Ordinal);
     }
 
-    bool HasCookies() => cookies.GetCookies(baseUri).Count > 0 || cookies.GetAllCookies().Any(c => !c.Expired);
+    static bool IsSessionCookie(Cookie c) =>
+        !c.Expired && !string.Equals(c.Name, LanguageCookieName, StringComparison.OrdinalIgnoreCase);
+
+    void EnsureLanguageCookie()
+    {
+        var existing = cookies.GetCookies(baseUri)[LanguageCookieName];
+        if (existing is { Expired: false, Value: "1" }) return;
+        cookies.Add(baseUri, new Cookie(LanguageCookieName, "1") { Path = "/" });
+    }
+
+    bool HasCookies() =>
+        cookies.GetCookies(baseUri).Any(IsSessionCookie) || cookies.GetAllCookies().Any(IsSessionCookie);
 
     void ExpireCookies()
     {
-        foreach (Cookie c in cookies.GetCookies(baseUri)) c.Expired = true;
-        foreach (Cookie c in cookies.GetAllCookies()) c.Expired = true;
+        foreach (Cookie c in cookies.GetCookies(baseUri))
+            if (!string.Equals(c.Name, LanguageCookieName, StringComparison.OrdinalIgnoreCase))
+                c.Expired = true;
+        foreach (Cookie c in cookies.GetAllCookies())
+            if (!string.Equals(c.Name, LanguageCookieName, StringComparison.OrdinalIgnoreCase))
+                c.Expired = true;
+        EnsureLanguageCookie();
+    }
+
+    static bool CoversPortalApiPath(string? path) => path is "/" or "/3.0" or "/3.0/";
+
+    void ExpireAuthCookies()
+    {
+        foreach (Cookie c in cookies.GetAllCookies())
+            if (string.Equals(c.Name, AuthTokenCookieName, StringComparison.OrdinalIgnoreCase))
+                c.Expired = true;
+    }
+
+    void CaptureAuthCookie(HttpResponseMessage response)
+    {
+        if (!response.Headers.TryGetValues("Set-Cookie", out var setCookies)) return;
+        var now = time.GetUtcNow();
+        foreach (string raw in setCookies)
+        {
+            ReadOnlySpan<char> first = raw.AsSpan();
+            int semi = first.IndexOf(';');
+            if (semi >= 0) first = first[..semi];
+            first = first.Trim();
+            const string Prefix = AuthTokenCookieName + "=";
+            if (!first.StartsWith(Prefix, StringComparison.Ordinal)) continue;
+            string val = first[Prefix.Length..].Trim().ToString();
+            if (val.Length == 0 || val == "\"\"" || IsCookieDeletion(raw, now))
+            {
+                ExpireAuthCookies();
+                continue;
+            }
+            if (val.Length > 4096 || val.Any(ch => char.IsControl(ch) || ch is ';' or ',' or '"')) continue;
+
+            var active = cookies.GetAllCookies()
+                .Where(c => !c.Expired && string.Equals(c.Name, AuthTokenCookieName, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (active.Count == 1
+                && string.Equals(active[0].Value, val, StringComparison.Ordinal)
+                && CoversPortalApiPath(active[0].Path))
+                continue;
+
+            ExpireAuthCookies();
+            try
+            {
+                cookies.Add(baseUri, new Cookie(AuthTokenCookieName, val) { Path = "/", Secure = true, HttpOnly = true });
+            }
+            catch (CookieException)
+            {
+            }
+        }
+    }
+
+    static bool IsCookieDeletion(string setCookie, DateTimeOffset now)
+    {
+        foreach (string part in setCookie.Split(';').Skip(1))
+        {
+            ReadOnlySpan<char> attr = part.AsSpan().Trim();
+            if (attr.StartsWith("Max-Age=", StringComparison.OrdinalIgnoreCase)
+                && long.TryParse(attr["Max-Age=".Length..].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long maxAge)
+                && maxAge <= 0)
+                return true;
+            if (attr.StartsWith("Expires=", StringComparison.OrdinalIgnoreCase))
+            {
+                string rawExp = attr["Expires=".Length..].Trim().ToString();
+                if (TryParseCookieExpires(rawExp, out var expiresAt) && expiresAt <= now)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    static bool TryParseCookieExpires(string raw, out DateTimeOffset expiresAt)
+    {
+        if (DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out expiresAt))
+            return true;
+        if (raw.Contains('-', StringComparison.Ordinal)
+            && DateTimeOffset.TryParse(raw.Replace('-', ' '), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out expiresAt))
+            return true;
+        expiresAt = default;
+        return false;
+    }
+
+    static bool TryGetResponseDate(HttpResponseMessage response, out DateTimeOffset date)
+    {
+        if (response.Headers.Date is { } headerDate)
+        {
+            date = headerDate;
+            return true;
+        }
+        if (response.Headers.TryGetValues("Date", out var values))
+        {
+            foreach (string raw in values)
+                if (DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out date))
+                    return true;
+        }
+        date = default;
+        return false;
     }
 
     async Task<T> OneAtATimeAsync<T>(Func<Task<T>> work, CancellationToken ct)
@@ -80,31 +225,51 @@ public sealed class YabPortal : IBastionPortal
         finally { try { gate.Release(); } catch (ObjectDisposedException) { } }
     }
 
-    async Task<JsonElement> PostAsync(string path, object body, bool encrypt, CancellationToken ct)
+    async Task<JsonElement> PostAsync(string path, object body, bool encrypt, string step, CancellationToken ct, long? provisionalTimestampMs = null)
     {
+        EnsureLanguageCookie();
         string json = JsonSerializer.Serialize(new { c = new { }, b = body }, WireJson);
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri, path));
-        if (hasTimestamp)
+        long? requestTs = hasTimestamp
+            ? serverTimestampMs + (time.GetUtcNow().ToUnixTimeMilliseconds() - localTimestampMs)
+            : provisionalTimestampMs;
+        if (requestTs is { } ts)
         {
-            long ts = serverTimestampMs + (time.GetUtcNow().ToUnixTimeMilliseconds() - localTimestampMs);
             request.Headers.TryAddWithoutValidation("timestamp", ts.ToString(CultureInfo.InvariantCulture));
             request.Headers.TryAddWithoutValidation("nonce", YabCrypto.Nonce(YabCrypto.RandomString(16), ts));
         }
         string payload = encrypt && encryptEnabled && sessionKey.Length == 16
             ? YabCrypto.Encrypt(json, sessionKey)
             : json;
-        request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+        var content = new ByteArrayContent(Encoding.UTF8.GetBytes(payload));
+        content.Headers.TryAddWithoutValidation("Content-Type", "application/json;charset=UTF-8");
+        request.Content = content;
 
         using var response = await SendAsync(request, ct);
+        CaptureAuthCookie(response);
+        if (!hasTimestamp && TryGetResponseDate(response, out var respDate))
+            lastResponseDate = respDate;
+
         int status = (int)response.StatusCode;
         if (signedIn && status is 401 or 301 or 302 or 303 or 307 or 308)
         {
             ExpireCookies();
             signedIn = false;
             sessionKey = "";
+            hasTimestamp = false;
+            lastResponseDate = null;
             throw new FortPortalException("堡垒机登录已过期，请重新登录", signedOut: true, status: status);
         }
-        if (status != 200) throw new FortPortalException($"堡垒机网页返回 HTTP {status}", status: status);
+        if (status != 200)
+        {
+            string reason = ExtractHttpReason(await ReadErrorSnippetAsync(response, ct));
+            string statusText = status.ToString(CultureInfo.InvariantCulture);
+            throw new FortPortalException(
+                reason.Length > 0
+                    ? $"堡垒机网页返回 HTTP {statusText}（{step}：{reason}）"
+                    : $"堡垒机网页返回 HTTP {statusText}（{step}）",
+                status: status);
+        }
 
         string text = await ReadAsync(response, ct);
         JsonElement root;
@@ -131,6 +296,8 @@ public sealed class YabPortal : IBastionPortal
             ExpireCookies();
             signedIn = false;
             sessionKey = "";
+            hasTimestamp = false;
+            lastResponseDate = null;
             throw new FortPortalException("堡垒机登录已过期，请重新登录", signedOut: true);
         }
         return root;
@@ -161,6 +328,145 @@ public sealed class YabPortal : IBastionPortal
         return Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
     }
 
+    static async Task<string> ReadErrorSnippetAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
+            await using var stream = await response.Content.ReadAsStreamAsync(cts.Token);
+            var buffer = new byte[MaxErrorBytes];
+            int total = 0;
+            while (total < MaxErrorBytes)
+            {
+                int n = await stream.ReadAsync(buffer.AsMemory(total, MaxErrorBytes - total), cts.Token);
+                if (n <= 0) break;
+                total += n;
+            }
+            return total == 0 ? "" : Encoding.UTF8.GetString(buffer, 0, total);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return "";
+        }
+    }
+
+    static string ExtractHttpReason(string snippet)
+    {
+        if (string.IsNullOrWhiteSpace(snippet)) return "";
+        if (snippet.Length > MaxErrorBytes) snippet = snippet[..MaxErrorBytes];
+        string trimmed = snippet.AsSpan().TrimStart().TrimStart('\uFEFF').TrimStart().ToString();
+        if (trimmed.StartsWith('{'))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(trimmed, new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip, MaxDepth = 16 });
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (string field in new[] { "msg", "message", "errorMsg", "error" })
+                    {
+                        if (doc.RootElement.TryGetProperty(field, out var prop) && prop.ValueKind == JsonValueKind.String)
+                        {
+                            string cleaned = CleanHttpHint(prop.GetString() ?? "");
+                            if (cleaned.Length > 0) return cleaned;
+                        }
+                    }
+                    return "";
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        try
+        {
+            var match = HtmlTitleRegex.Match(trimmed);
+            if (match.Success)
+                return CleanHttpHint(match.Groups[1].Value);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+        }
+        return "";
+    }
+
+    internal static string CleanHttpHint(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        int take = Math.Min(raw.Length, MaxHintInputChars);
+        if (take < raw.Length && take > 0 && char.IsHighSurrogate(raw[take - 1]))
+            take--;
+        string text = take == raw.Length ? raw : raw[..take];
+
+        try
+        {
+            text = WebUtility.HtmlDecode(text);
+            text = HtmlTagRegex.Replace(text, " ");
+
+            var normalized = new StringBuilder(Math.Min(text.Length, 512));
+            bool prevSpace = true;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (char.IsWhiteSpace(c))
+                {
+                    if (!prevSpace)
+                    {
+                        normalized.Append(' ');
+                        prevSpace = true;
+                    }
+                    continue;
+                }
+                if (char.IsHighSurrogate(c))
+                {
+                    if (i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                    {
+                        var pairCategory = CharUnicodeInfo.GetUnicodeCategory(text, i);
+                        if (pairCategory is not (UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned))
+                        {
+                            normalized.Append(c);
+                            normalized.Append(text[i + 1]);
+                            prevSpace = false;
+                        }
+                        i++;
+                    }
+                    continue;
+                }
+                if (char.IsLowSurrogate(c) || char.IsControl(c) || char.GetUnicodeCategory(c) is UnicodeCategory.Format or UnicodeCategory.PrivateUse)
+                    continue;
+                normalized.Append(c);
+                prevSpace = false;
+            }
+
+            text = normalized.ToString().Trim();
+            if (text.Length == 0) return "";
+
+            text = UriSchemeRegex.Replace(text, "…");
+            text = BracketedIpv6Regex.Replace(text, "…");
+            text = PlainIpv6Regex.Replace(text, "…");
+            text = Ipv4Regex.Replace(text, "…");
+            text = KvSecretRegex.Replace(text, "${prefix}…");
+            text = BearerRegex.Replace(text, "${prefix}…");
+            text = LongTokenRegex.Replace(text, "…");
+            text = MultiEllipsisRegex.Replace(text, "…").Trim();
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return "";
+        }
+
+        if (text.Length > 80)
+        {
+            int cut = 79;
+            if (cut > 0 && char.IsHighSurrogate(text[cut - 1]))
+                cut--;
+            text = text[..cut].TrimEnd() + "…";
+        }
+        return text;
+    }
+
     public Task LoginAsync(string tenant, string user, string password, Func<CancellationToken, Task<string?>> code, CancellationToken ct) =>
         OneAtATimeAsync(async () =>
         {
@@ -171,8 +477,18 @@ public sealed class YabPortal : IBastionPortal
             sessionKey = "";
             encryptEnabled = true;
             hasTimestamp = false;
+            lastResponseDate = null;
 
-            var cfg = await PostAsync("/3.0/authService/config", new { }, encrypt: false, ct);
+            JsonElement cfg;
+            try
+            {
+                cfg = await PostAsync("/3.0/authService/config", new { }, encrypt: false, "读取登录配置", ct);
+            }
+            catch (FortPortalException ex) when (ex.Status == 400 && !hasTimestamp && !ct.IsCancellationRequested)
+            {
+                long provisionalTs = (lastResponseDate ?? time.GetUtcNow()).ToUnixTimeMilliseconds();
+                cfg = await PostAsync("/3.0/authService/config", new { }, encrypt: false, "读取登录配置", ct, provisionalTimestampMs: provisionalTs);
+            }
             if (Code(cfg) != 0) throw new FortPortalException("读取堡垒机登录配置失败：" + CleanMsg(cfg));
             var constant = TryObject(cfg, "data", out var cfgData) && TryObject(cfgData, "constant", out var c) ? c : default;
             encryptEnabled = !IsFlag(constant, "encrpt", 0);
@@ -180,7 +496,7 @@ public sealed class YabPortal : IBastionPortal
                 throw new FortPortalException("堡垒机开启了图形验证码，本程序暂不支持；请在浏览器里登录");
             if (!hasTimestamp) throw new FortPortalException("堡垒机没有返回服务器时间戳");
 
-            var login = await PostAsync("/3.0/authService/login", new { username = user, pwd = YabCrypto.Encrypt(password) }, encrypt: false, CancellationToken.None);
+            var login = await PostAsync("/3.0/authService/login", new { username = user, pwd = YabCrypto.Encrypt(password) }, encrypt: false, "提交登录", CancellationToken.None);
             int loginCode = Code(login);
             if (TryObject(login, "data", out var loginData)
                 && Text(loginData, "token") is { Length: >= 24 and <= 4096 } token
@@ -219,7 +535,7 @@ public sealed class YabPortal : IBastionPortal
             try
             {
                 ct.ThrowIfCancellationRequested();
-                var cfgAfter = await PostAsync("/3.0/authService/config", new { }, encrypt: false, ct);
+                var cfgAfter = await PostAsync("/3.0/authService/config", new { }, encrypt: false, "复核登录配置", ct);
                 if (Code(cfgAfter) != 0) throw new FortPortalException("读取堡垒机登录配置失败：" + CleanMsg(cfgAfter));
             }
             catch
@@ -240,7 +556,7 @@ public sealed class YabPortal : IBastionPortal
             object reqBody = trimmed.Length > 0
                 ? new { page, pageSize = size, sKey = "", sValue = trimmed }
                 : new { page, pageSize = size };
-            var res = await PostAsync("/3.0/hostOpsService/hostOpsList", reqBody, encrypt: true, ct);
+            var res = await PostAsync("/3.0/hostOpsService/hostOpsList", reqBody, encrypt: true, "读取资产列表", ct);
             if (Code(res) != 0) throw new FortPortalException("读取资产失败：" + CleanMsg(res));
             if (!TryObject(res, "data", out var data)) throw new FortPortalException("堡垒机网页没有返回资产列表");
 
@@ -295,7 +611,7 @@ public sealed class YabPortal : IBastionPortal
             if (!asset.CanDesktop || asset.TypeId != "2") throw new FortPortalException("这台资产没有开放远程桌面（RDP）");
             if (asset.Id.Length == 0 || account.Id.Length == 0) throw new FortPortalException("堡垒机没有给出这个账号的编号，无法打开会话");
 
-            var cfg = await PostAsync("/3.0/hostOpsService/hostWebOpsConfigLoadDetail", new { }, encrypt: true, ct);
+            var cfg = await PostAsync("/3.0/hostOpsService/hostWebOpsConfigLoadDetail", new { }, encrypt: true, "读取运维配置", ct);
             if (Code(cfg) != 0) throw new FortPortalException("读取堡垒机运维配置失败：" + CleanMsg(cfg));
             int opsMethod = TryObject(cfg, "data", out var cfgData) && TryObject(cfgData, "rdp", out var rdpCfg)
                 ? Int(rdpCfg, "opsMethod", -1)
@@ -316,7 +632,7 @@ public sealed class YabPortal : IBastionPortal
                     },
                 },
             };
-            var opened = await PostAsync("/3.0/hostOpsService/loginResource", requestAccount, encrypt: true, ct);
+            var opened = await PostAsync("/3.0/hostOpsService/loginResource", requestAccount, encrypt: true, "申请远程桌面会话", ct);
             int code = Code(opened);
             if (code == 912)
             {
@@ -331,7 +647,7 @@ public sealed class YabPortal : IBastionPortal
                 requestAccount["account"] = targetUser;
                 requestAccount["isReleaseResLogin"] = 1;
                 requestAccount["pwd"] = YabCrypto.Encrypt(typed.Password);
-                opened = await PostAsync("/3.0/hostOpsService/loginResource", requestAccount, encrypt: true, ct);
+                opened = await PostAsync("/3.0/hostOpsService/loginResource", requestAccount, encrypt: true, "申请远程桌面会话", ct);
                 code = Code(opened);
             }
             if (code == 911) throw new FortPortalException("堡垒机要求双人授权审批，请在浏览器里操作");
@@ -368,7 +684,7 @@ public sealed class YabPortal : IBastionPortal
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            await PostAsync("/3.0/profileService/logout", new { }, encrypt: sessionKey.Length == 16, cts.Token);
+            await PostAsync("/3.0/profileService/logout", new { }, encrypt: sessionKey.Length == 16, "退出登录", cts.Token);
         }
         catch
         {
@@ -378,6 +694,8 @@ public sealed class YabPortal : IBastionPortal
             ExpireCookies();
             signedIn = false;
             sessionKey = "";
+            hasTimestamp = false;
+            lastResponseDate = null;
         }
     }
 

@@ -61,19 +61,24 @@ public sealed partial class App : Application
                 // never holds back the next (already acknowledged) one, and a failure stays local.
                 try
                 {
+                    bool first = true;
                     await foreach (var plan in Program.LaunchInbox.Reader.ReadAllAsync(lifetime.Token))
                     {
+                        bool isInitial = first;
+                        first = false;
+                        MainWindow? target = null;
                         try
                         {
-                            var target = desktop.Windows.OfType<MainWindow>().LastOrDefault(w => w.IsVisible && !w.IsClosing);
-                            if (plan.NewWindow || target == null) { target = MainWindow.Create(knownHosts, library, credentials, accounts, commands); target.Show(); }
-                            target.Activate();
-                            _ = AcceptAsync(target, plan);
+                            target = RouteLaunch(
+                                desktop.Windows,
+                                plan,
+                                () => MainWindow.Create(knownHosts, library, credentials, accounts, commands),
+                                wakeExisting: !isInitial);
+                            _ = AcceptAsync(target, desktop.Windows, plan);
                         }
                         catch (Exception e)
                         {
-                            if (plan.Connection != null) plan.Connection.Password = "";
-                            main.ViewModel.Notice = "唤醒处理失败：" + Forterm.Studio.ViewModels.WorkspaceViewModel.Short(e.Message);
+                            ReportWakeFailure(target, desktop.Windows, plan, e);
                         }
                     }
                 }
@@ -83,13 +88,38 @@ public sealed partial class App : Application
         base.OnFrameworkInitializationCompleted();
     }
 
-    static async Task AcceptAsync(MainWindow target, Forterm.Core.LaunchPlan plan)
+    internal static MainWindow? FindLiveWindow(IReadOnlyList<Avalonia.Controls.Window> windows) =>
+        windows.OfType<MainWindow>().LastOrDefault(w => w.IsVisible && !w.IsClosing)
+        ?? windows.OfType<MainWindow>().LastOrDefault(w => !w.IsClosing);
+
+    internal static MainWindow RouteLaunch(IReadOnlyList<Avalonia.Controls.Window> windows, LaunchPlan plan, Func<MainWindow> create, bool wakeExisting = true)
+    {
+        MainWindow? target = plan.NewWindow ? null : FindLiveWindow(windows);
+        if (target == null)
+        {
+            target = create();
+            target.Show();
+            target.Activate();
+            return target;
+        }
+        if (wakeExisting || target.WindowState == Avalonia.Controls.WindowState.Minimized || !target.IsVisible)
+            target.Wake();
+        else
+            target.Activate();
+        return target;
+    }
+
+    internal static void ReportWakeFailure(MainWindow? target, IReadOnlyList<Avalonia.Controls.Window> windows, LaunchPlan plan, Exception e)
+    {
+        if (plan.Connection != null) plan.Connection.Password = "";
+        var recipient = (target is { IsClosing: false } ? target : null) ?? FindLiveWindow(windows);
+        if (recipient?.DataContext is Forterm.Studio.ViewModels.MainWindowViewModel vm)
+            vm.Notice = "唤醒处理失败：" + Forterm.Studio.ViewModels.WorkspaceViewModel.Short(e.Message);
+    }
+
+    static async Task AcceptAsync(MainWindow target, IReadOnlyList<Avalonia.Controls.Window> windows, Forterm.Core.LaunchPlan plan)
     {
         try { await target.AcceptLaunchAsync(plan); }
-        catch (Exception e)
-        {
-            if (plan.Connection != null) plan.Connection.Password = "";
-            target.ViewModel.Notice = "唤醒处理失败：" + Forterm.Studio.ViewModels.WorkspaceViewModel.Short(e.Message);
-        }
+        catch (Exception e) { ReportWakeFailure(target, windows, plan, e); }
     }
 }

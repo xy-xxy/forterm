@@ -149,7 +149,7 @@
               </Button>
             </Grid>
             <TextBlock DockPanel.Dock="Top" Classes="dim" FontSize="11.5" TextWrapping="Wrap" LineHeight="17" Margin="0,6,0,10"
-                       Text="给 $user 账号用：在机器的“账号”里选它，打开时不用再输入。密码只在系统凭据中；每台机器选过的会被记住。"/>
+                       Text="给 $user 或需输密的预设账号用：在机器的“账号”里选它，打开时不用再输入。密码只在系统凭据中；每台机器选过的会被记住。"/>
             <!-- the form -->
             <StackPanel DockPanel.Dock="Top" IsVisible="{Binding IsEditing}" Spacing="8">
               <TextBlock Text="{Binding EditTitle}" FontSize="12.5" FontWeight="SemiBold"/>

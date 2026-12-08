@@ -1,10 +1,22 @@
+using System.Buffers;
+using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using Renci.SshNet.Common;
 using Renci.SshNet.Sftp;
 namespace Forterm.Core;
 
 public sealed record TransferPolicy(TimeSpan MetadataTimeout, TimeSpan IdleTimeout, TimeSpan OverallTimeout)
-{ public static TransferPolicy Default { get; } = new(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(30)); }
+{
+    public int WritePipelineDepth { get; init; } = 1;
+    public bool MetadataOnlyVerification { get; init; } = false;
+    public static TransferPolicy Default { get; } = new(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(30));
+    public static TransferPolicy StudioDefault { get; } = new(TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30), TimeSpan.FromHours(2))
+    {
+        WritePipelineDepth = 32,
+        MetadataOnlyVerification = true,
+    };
+}
 public sealed record RemoteStamp(long Length, DateTime Modified, int User, int Group, bool Directory, bool Regular, bool Link, uint Mode)
 { public static RemoteStamp From(SftpFileAttributes a) => new(a.Size, a.LastWriteTimeUtc, a.UserId, a.GroupId, a.IsDirectory, a.IsRegularFile, a.IsSymbolicLink, a.PermissionBits); }
 public sealed record RemoteDirectoryBinding(SftpLease Source, Guid SourceId, string Path, RemoteStamp Stamp);
@@ -54,11 +66,25 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
     }
     async Task CheckDirectory(RemoteDirectoryBinding d, CancellationToken ct)
     { Available(d); var now = await Directory(d.Source, d.Path, ct); if (now.User != d.Stamp.User || now.Group != d.Stamp.Group || now.Mode != d.Stamp.Mode) throw new IOException("远程目录身份属性已变化"); Available(d); }
+
+    public async Task<RemoteFileVersion> CaptureRemoteMetadataAsync(RemoteDirectoryBinding d, string name, CancellationToken ct, long maxBytes = long.MaxValue)
+    {
+        await CheckDirectory(d, ct); string path = d.Path.TrimEnd('/') + "/" + Name(name); var stamp = await Stat(d.Source, path, ct); if (stamp == null) return new(path, null, null);
+        if (!stamp.Regular || stamp.Link || stamp.Length < 0 || stamp.Length > maxBytes) throw new IOException("只传输普通文件，不跟随链接或特殊文件");
+        return new(path, stamp, null);
+    }
     public async Task<RemoteFileVersion> CaptureRemoteAsync(RemoteDirectoryBinding d, string name, CancellationToken ct, long maxBytes = long.MaxValue)
     {
         await CheckDirectory(d, ct); string path = d.Path.TrimEnd('/') + "/" + Name(name); var stamp = await Stat(d.Source, path, ct); if (stamp == null) return new(path, null, null);
         if (!stamp.Regular || stamp.Link || stamp.Length < 0 || stamp.Length > maxBytes) throw new IOException("只传输普通文件，不跟随链接或特殊文件");
         string hash = await HashRemote(d.Source, path, ct, Math.Min(stamp.Length, maxBytes)); if (stamp != await Stat(d.Source, path, ct)) throw new IOException("远程文件在核对时变化"); return new(path, stamp, hash);
+    }
+    public LocalFileVersion CaptureLocalMetadata(string path)
+    {
+        path = LocalStamp.FullPath(path); var parent = LocalStamp.RequireParent(path); var stamp = LocalStamp.Read(path);
+        if (stamp == null) return new(path, null, parent, null);
+        if (stamp.Directory) throw new IOException("请选择本地普通文件");
+        return new(path, stamp, parent, null);
     }
     public async Task<LocalFileVersion> CaptureLocalAsync(string path, CancellationToken ct)
     {
@@ -68,21 +94,136 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
     async Task CheckLocal(LocalFileVersion v, CancellationToken ct)
     {
         if (!LocalStamp.SameDirectory(v.Parent, LocalStamp.RequireParent(v.Path)) || v.Stamp != LocalStamp.Read(v.Path)) throw new IOException("本地文件或父目录已变化，未覆盖");
-        if (v.Stamp != null && v.Hash != await HashLocal(v.Path, ct)) throw new IOException("本地文件内容已变化，未覆盖");
+        if (v.Stamp != null && v.Hash != null && v.Hash != await HashLocal(v.Path, ct)) throw new IOException("本地文件内容已变化，未覆盖");
     }
     async Task CheckRemote(RemoteDirectoryBinding d, RemoteFileVersion v, CancellationToken ct)
     {
         string expected = d.Path.TrimEnd('/') + "/" + Name(v.Path[(v.Path.LastIndexOf('/') + 1)..]);
         if (!StringComparer.Ordinal.Equals(expected, v.Path)) throw new IOException("文件路径不属于已绑定的原目录，拒绝改投目标");
         await CheckDirectory(d, ct); if (v.Stamp != await Stat(d.Source, v.Path, ct)) throw new IOException("远程目标属性已变化，未覆盖");
-        if (v.Stamp != null && v.Hash != await HashRemote(d.Source, v.Path, ct, v.Stamp.Length)) throw new IOException("远程文件内容已变化，未覆盖");
+        if (v.Stamp != null && v.Hash != null && v.Hash != await HashRemote(d.Source, v.Path, ct, v.Stamp.Length)) throw new IOException("远程文件内容已变化，未覆盖");
     }
+
+    static async Task CloseStreamBoundedAsync(SftpFileStream stream, SftpLease source, TimeSpan timeout, CancellationToken ct)
+    {
+        using var closeCts = CancellationTokenSource.CreateLinkedTokenSource(ct, source.Closed);
+        closeCts.CancelAfter(timeout);
+        try
+        {
+            await stream.CloseAsync(closeCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && !source.Closed.IsCancellationRequested)
+        {
+            try { source.Dispose(); } catch { }
+            throw new TimeoutException("关闭远程文件句柄超时，已停止当前文件通道");
+        }
+        catch (OperationCanceledException) when (!source.Closed.IsCancellationRequested)
+        {
+            using var grace = CancellationTokenSource.CreateLinkedTokenSource(source.Closed);
+            grace.CancelAfter(TimeSpan.FromMilliseconds(Math.Clamp(timeout.TotalMilliseconds, 100, 1500)));
+            try { await stream.CloseAsync(grace.Token).ConfigureAwait(false); }
+            catch { try { source.Dispose(); } catch { } }
+            ct.ThrowIfCancellationRequested();
+            throw;
+        }
+    }
+
+    static async Task CloseStreamOnCleanupAsync(SftpFileStream stream, SftpLease source, TimeSpan timeout)
+    {
+        if (!source.IsAvailable)
+        {
+            stream.AbandonLocal();
+            return;
+        }
+        using var cleanupClose = CancellationTokenSource.CreateLinkedTokenSource(source.Closed);
+        cleanupClose.CancelAfter(TimeSpan.FromMilliseconds(Math.Clamp(timeout.TotalMilliseconds, 100, 3000)));
+        try
+        {
+            await stream.CloseAsync(cleanupClose.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            if (!source.Closed.IsCancellationRequested)
+            {
+                try { source.Dispose(); } catch { }
+            }
+        }
+    }
+
+    async Task RunBoundedMutationAsync(RemoteDirectoryBinding d, Func<CancellationToken, Task> mutation, CancellationToken callerToken)
+    {
+        callerToken.ThrowIfCancellationRequested();
+        Available(d);
+        using var serverTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(d.Source.Closed);
+        serverTimeoutCts.CancelAfter(options.MetadataTimeout);
+        var work = Task.Run(() => mutation(serverTimeoutCts.Token), CancellationToken.None);
+        _ = work.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        try
+        {
+            await work.WaitAsync(callerToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (callerToken.IsCancellationRequested && !d.Source.Closed.IsCancellationRequested)
+        {
+            using var grace = CancellationTokenSource.CreateLinkedTokenSource(d.Source.Closed);
+            grace.CancelAfter(TimeSpan.FromMilliseconds(Math.Clamp(options.MetadataTimeout.TotalMilliseconds, 100, 1500)));
+            try
+            {
+                await work.WaitAsync(grace.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                try { serverTimeoutCts.Cancel(); } catch { }
+                try { d.Source.Dispose(); } catch { }
+            }
+            catch
+            {
+            }
+            callerToken.ThrowIfCancellationRequested();
+            throw;
+        }
+        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested && !d.Source.Closed.IsCancellationRequested)
+        {
+            try { d.Source.Dispose(); } catch { }
+            throw new TimeoutException("远程元数据读取超时；没有将未知状态当成不存在");
+        }
+    }
+
     async Task<string> HashRemote(SftpLease s, string path, CancellationToken ct, long maxBytes = long.MaxValue)
     {
-        await using var stream = await Metadata(t => s.Client.OpenRawAsync(path, FileMode.Open, FileAccess.Read, t), ct);
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256); byte[] block = new byte[32768]; long count = 0;
-        while (true) { int n = await stream.ReadAsync(block, ct); if (n == 0) break; if (count > maxBytes - n) throw new IOException("远程文件超过读取边界"); count += n; hash.AppendData(block, 0, n); }
-        return Convert.ToHexString(hash.GetHashAndReset());
+        var stream = await Metadata(t => s.Client.OpenRawAsync(path, FileMode.Open, FileAccess.Read, t), ct);
+        try
+        {
+            if (maxBytes is >= 0 and < long.MaxValue)
+                stream.PrimeKnownReadLength(maxBytes, 32);
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            byte[] block = new byte[32768];
+            long count = 0;
+            while (true)
+            {
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct, s.Closed);
+                idle.CancelAfter(options.IdleTimeout);
+                int n;
+                try
+                {
+                    n = await stream.ReadAsync(block, idle.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested && !s.Closed.IsCancellationRequested)
+                {
+                    try { s.Dispose(); } catch { }
+                    throw new TimeoutException("远程文件校验读取超时，已停止当前任务");
+                }
+                if (n == 0) break;
+                if (count > maxBytes - n) throw new IOException("远程文件超过读取边界");
+                count += n;
+                hash.AppendData(block, 0, n);
+            }
+            await CloseStreamBoundedAsync(stream, s, options.MetadataTimeout, ct).ConfigureAwait(false);
+            return Convert.ToHexString(hash.GetHashAndReset());
+        }
+        finally
+        {
+            await CloseStreamOnCleanupAsync(stream, s, options.MetadataTimeout).ConfigureAwait(false);
+        }
     }
     static async Task<string> HashLocal(string path, CancellationToken ct) { await using var s = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 32768, true); return await Hash(s, ct); }
     static async Task<string> Hash(Stream stream, CancellationToken ct) => Convert.ToHexString(await SHA256.HashDataAsync(stream, ct));
@@ -97,15 +238,199 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
         }
         await output.FlushAsync(ct); if (bytes != length) throw new IOException("内容长度在传输期间变化"); return (bytes, Convert.ToHexString(hash.GetHashAndReset()));
     }
-    public async Task UploadAsync(UploadPlan plan, IProgress<TransferProgress> progress, CancellationToken ct)
+
+    async Task<(long Bytes, string Hash)> CopyPipelinedAsync(
+        Stream input,
+        SftpFileStream output,
+        SftpLease source,
+        long length,
+        int pipelineDepth,
+        IProgress<TransferProgress> progress,
+        CancellationToken ct)
+    {
+        int depth = Math.Clamp(pipelineDepth, 1, 64);
+        int chunkSize = output.GetOptimalWriteLength(65536u);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var slots = new SemaphoreSlim(depth, depth);
+        using var abortCts = CancellationTokenSource.CreateLinkedTokenSource(ct, source.Closed);
+        var transferToken = abortCts.Token;
+
+        long lastActivityTicks = Stopwatch.GetTimestamp();
+        long ackedBytes = 0;
+        long highestReported = 0;
+        int timedOutByWatchdog = 0;
+        int pendingCount = 0;
+        Exception? firstWriteError = null;
+        object errorGate = new();
+        var inFlight = new List<Task>(depth * 2);
+
+        void TouchActivity() => Interlocked.Exchange(ref lastActivityTicks, Stopwatch.GetTimestamp());
+
+        void RecordError(Exception ex)
+        {
+            lock (errorGate)
+            {
+                firstWriteError ??= ex;
+            }
+            try { abortCts.Cancel(); } catch { }
+        }
+
+        void ReportAck(int n)
+        {
+            long totalAcked = Interlocked.Add(ref ackedBytes, n);
+            TouchActivity();
+            long prev = Interlocked.Read(ref highestReported);
+            while (totalAcked > prev)
+            {
+                long seen = Interlocked.CompareExchange(ref highestReported, totalAcked, prev);
+                if (seen == prev)
+                {
+                    progress.Report(new(totalAcked, length, "传输中"));
+                    break;
+                }
+                prev = seen;
+            }
+        }
+
+        async Task SendChunkAsync(ulong serverOffset, byte[] chunk, int chunkLen)
+        {
+            bool canReturnBuffer = false;
+            try
+            {
+                await output.WriteChunkAtAsync(serverOffset, chunk, 0, chunkLen, transferToken).ConfigureAwait(false);
+                canReturnBuffer = true;
+                ReportAck(chunkLen);
+            }
+            catch (OperationCanceledException) when (transferToken.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                if (ex is SftpException) canReturnBuffer = true;
+                RecordError(ex);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref pendingCount);
+                if (canReturnBuffer)
+                    ArrayPool<byte>.Shared.Return(chunk);
+                try { slots.Release(); } catch (ObjectDisposedException) { }
+            }
+        }
+
+        using var watchdogDone = new CancellationTokenSource();
+        using var watchdogLinked = CancellationTokenSource.CreateLinkedTokenSource(transferToken, watchdogDone.Token);
+        long idleLimitTicks = (long)Math.Max(1, Math.Round(options.IdleTimeout.TotalSeconds * Stopwatch.Frequency));
+        int pollMs = (int)Math.Clamp(options.IdleTimeout.TotalMilliseconds / 4, 20, 500);
+        var watchdog = Task.Run(async () =>
+        {
+            try
+            {
+                while (!watchdogLinked.IsCancellationRequested)
+                {
+                    await Task.Delay(pollMs, watchdogLinked.Token).ConfigureAwait(false);
+                    long elapsed = Stopwatch.GetTimestamp() - Interlocked.Read(ref lastActivityTicks);
+                    if (elapsed >= idleLimitTicks)
+                    {
+                        Interlocked.Exchange(ref timedOutByWatchdog, 1);
+                        try { abortCts.Cancel(); } catch { }
+                        return;
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+        }, CancellationToken.None);
+
+        long readBytes = 0;
+        byte[] readScratch = ArrayPool<byte>.Shared.Rent(chunkSize);
+        Exception? loopError = null;
+        try
+        {
+            while (true)
+            {
+                lock (errorGate) { if (firstWriteError != null) break; }
+                int n = 0;
+                while (n < chunkSize)
+                {
+                    int got = await input.ReadAsync(readScratch.AsMemory(n, chunkSize - n), transferToken).ConfigureAwait(false);
+                    if (got == 0) break;
+                    if (Volatile.Read(ref pendingCount) == 0) TouchActivity();
+                    n += got;
+                }
+                if (n == 0) break;
+                if (readBytes > length - n) throw new IOException("内容在传输时超过预先核对的长度");
+                hash.AppendData(readScratch, 0, n);
+                ulong offset = (ulong)readBytes;
+                readBytes += n;
+
+                await slots.WaitAsync(transferToken).ConfigureAwait(false);
+                lock (errorGate)
+                {
+                    if (firstWriteError != null)
+                    {
+                        slots.Release();
+                        break;
+                    }
+                }
+
+                byte[] chunk = ArrayPool<byte>.Shared.Rent(n);
+                Buffer.BlockCopy(readScratch, 0, chunk, 0, n);
+                Interlocked.Increment(ref pendingCount);
+                if (inFlight.Count >= depth * 2)
+                    inFlight.RemoveAll(static t => t.IsCompleted);
+                inFlight.Add(SendChunkAsync(offset, chunk, n));
+            }
+
+            await Task.WhenAll(inFlight).WaitAsync(transferToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            loopError = ex;
+        }
+        finally
+        {
+            try { abortCts.Cancel(); } catch { }
+            watchdogDone.Cancel();
+            try { await Task.WhenAll(inFlight).ConfigureAwait(false); } catch { }
+            try { await watchdog.ConfigureAwait(false); } catch { }
+            ArrayPool<byte>.Shared.Return(readScratch);
+        }
+
+        if (Volatile.Read(ref timedOutByWatchdog) == 1 && !ct.IsCancellationRequested && !source.Closed.IsCancellationRequested)
+        {
+            try { source.Dispose(); } catch { }
+            throw new TimeoutException("传输长时间无进展，已停止当前任务");
+        }
+        if (ct.IsCancellationRequested)
+            ct.ThrowIfCancellationRequested();
+        if (source.Closed.IsCancellationRequested)
+            source.Closed.ThrowIfCancellationRequested();
+
+        Exception? fatal;
+        lock (errorGate) { fatal = firstWriteError; }
+        if (fatal != null)
+            ExceptionDispatchInfo.Capture(fatal).Throw();
+        if (loopError != null)
+            ExceptionDispatchInfo.Capture(loopError).Throw();
+
+        if (readBytes != length || Interlocked.Read(ref ackedBytes) != length)
+            throw new IOException("内容长度在传输期间变化");
+        return (ackedBytes, Convert.ToHexString(hash.GetHashAndReset()));
+    }
+
+    public Task UploadAsync(UploadPlan plan, IProgress<TransferProgress> progress, CancellationToken ct) =>
+        UploadWithHashAsync(plan, progress, ct);
+
+    public async Task<string> UploadWithHashAsync(UploadPlan plan, IProgress<TransferProgress> progress, CancellationToken ct)
     {
         using var reservation = await FileReservations.AcquireAsync(new[] { plan.Directory.Source }, ct);
         if (plan.Input.Stamp is not { Directory: false } stamp) throw new IOException("上传源不是普通文件");
-        await UploadContentAsync(plan.Directory, plan.Target, stamp.Length, plan.Input.Hash!, plan.ReplaceApproved,
-            _ => Task.FromResult<Stream>(new FileStream(plan.Input.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 32768, true)),
+        return await UploadContentAsync(plan.Directory, plan.Target, stamp.Length, plan.Input.Hash, plan.ReplaceApproved,
+            _ => Task.FromResult<Stream>(new FileStream(plan.Input.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, true)),
             token => CheckLocal(plan.Input, token), progress, ct);
     }
-    async Task UploadContentAsync(RemoteDirectoryBinding d, RemoteFileVersion target, long length, string hash, bool replaceApproved,
+
+    async Task<string> UploadContentAsync(RemoteDirectoryBinding d, RemoteFileVersion target, long length, string? expectedHash, bool replaceApproved,
         Func<CancellationToken, Task<Stream>> openInput, Func<CancellationToken, Task> checkInput, IProgress<TransferProgress> progress, CancellationToken ct)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, d.Source.Closed); lifetime.CancelAfter(options.OverallTimeout); var token = lifetime.Token;
@@ -114,6 +439,7 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
         // "failure", and the path of a file still open for writing with "No such file"): once its handle refuses, the temporary
         // file is closed and checked by its path instead. A server that answers keeps every check by handle.
         bool byPath = false;
+        Exception? primaryError = null;
         try
         {
             await checkInput(token); await CheckRemote(d, target, token);
@@ -125,27 +451,45 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
                 staging = await Metadata(t => d.Source.Client.OpenRawAsync(temp, FileMode.CreateNew, FileAccess.Write, t), token);
                 created = true;
                 byPath = d.Source.PathStampWhenHandleFails && !await HandleAnswers(staging, token);
-                copied = await Copy(input, staging, length, progress, token);
+                copied = options.WritePipelineDepth > 1
+                    ? await CopyPipelinedAsync(input, staging, d.Source, length, options.WritePipelineDepth, progress, token)
+                    : await Copy(input, staging, length, progress, token);
             }
             progress.Report(new(copied.Bytes, length, "校验内容"));
+            if (expectedHash != null && copied.Hash != expectedHash)
+                throw new IOException("上传内容校验失败，未提交目标");
+
             if (!byPath)
             {
                 try
                 {
-                    if (copied.Hash != hash || await HashRemote(d.Source, temp, token, length) != copied.Hash) throw new IOException("上传内容校验失败，未提交目标");
+                    if (options.MetadataOnlyVerification)
+                    {
+                        var initialHandleStamp = RemoteStamp.From(await Metadata(t => staging!.ReadHandleAttributesAsync(t), token));
+                        if (initialHandleStamp is not { Regular: true, Link: false } || initialHandleStamp.Length != copied.Bytes)
+                            throw new IOException("上传内容校验失败，未提交目标");
+                    }
+                    else
+                    {
+                        if (await HashRemote(d.Source, temp, token, length) != copied.Hash)
+                            throw new IOException("上传内容校验失败，未提交目标");
+                    }
                     if (target.Stamp != null)
                     {
                         var temporaryStamp = RemoteStamp.From(await Metadata(t => staging!.ReadHandleAttributesAsync(t), token));
                         if (temporaryStamp == null || temporaryStamp.User != target.Stamp.User || temporaryStamp.Group != target.Stamp.Group) throw new IOException("无法保留旧目标的所有者或组，未提交覆盖");
-                        try { await Metadata(async t => { await staging!.SetHandlePermissionsAsync(short.Parse(Convert.ToString((int)target.Stamp.Mode, 8), System.Globalization.CultureInfo.InvariantCulture), t); return true; }, token); }
-                        catch (TimeoutException) { d.Source.Dispose(); throw; }
-                        catch (OperationCanceledException) { d.Source.Dispose(); throw; }
-                        if ((await Metadata(t => staging!.ReadHandleAttributesAsync(t), token)).PermissionBits != target.Stamp.Mode) throw new IOException("服务器未保留目标权限，未提交覆盖");
+                        short mode = short.Parse(Convert.ToString((int)target.Stamp.Mode, 8), System.Globalization.CultureInfo.InvariantCulture);
+                        await RunBoundedMutationAsync(d, t => staging!.SetHandlePermissionsAsync(mode, t), token);
+                        var afterMode = await Metadata(t => staging!.ReadHandleAttributesAsync(t), token);
+                        if (afterMode.PermissionBits != target.Stamp.Mode || afterMode.Size != copied.Bytes) throw new IOException("服务器未保留目标权限，未提交覆盖");
                     }
                     var handleVersion = RemoteStamp.From(await Metadata(t => staging!.ReadHandleAttributesAsync(t), token));
+                    if (handleVersion is not { Regular: true, Link: false } || handleVersion.Length != copied.Bytes)
+                        throw new IOException("临时上传文件不完整或已被替换，未提交");
                     if (handleVersion != await Stat(d.Source, temp, token)) throw new IOException("临时上传路径已被替换，未提交");
                     await checkInput(token); await CheckRemote(d, target, token); token.ThrowIfCancellationRequested(); Available(d);
-                    await staging!.DisposeAsync(); staging = null;
+                    await CloseStreamBoundedAsync(staging!, d.Source, options.MetadataTimeout, token);
+                    staging = null;
                 }
                 catch (SftpException e) when (d.Source.PathStampWhenHandleFails && e is not SftpPathNotFoundException) { byPath = true; }
             }
@@ -156,18 +500,24 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
                     try { return await action(); }
                     catch (SftpException e) { throw new IOException(what + "失败（服务器说：" + SshTrace.Plain(e.Message, 200) + "），未提交", e); }
                 }
-                if (staging != null) { await Step("关闭临时文件", async () => { await staging.DisposeAsync(); return true; }); staging = null; }
+                if (staging != null)
+                {
+                    await Step("关闭临时文件", async () => { await CloseStreamBoundedAsync(staging, d.Source, options.MetadataTimeout, token); return true; });
+                    staging = null;
+                }
                 var stamp = await Step("读取临时文件的属性", () => Stat(d.Source, temp, token));
                 if (stamp == null) throw new IOException("写完的临时文件在服务器上找不到，未提交");
                 if (stamp is not { Regular: true, Link: false } || stamp.Length != copied.Bytes) throw new IOException("临时上传文件不完整或已被替换，未提交");
-                if (copied.Hash != hash || await Step("读回临时文件做校验", () => HashRemote(d.Source, temp, token, length)) != copied.Hash) throw new IOException("上传内容校验失败，未提交目标");
+                if (!options.MetadataOnlyVerification)
+                {
+                    if (await Step("读回临时文件做校验", () => HashRemote(d.Source, temp, token, length)) != copied.Hash)
+                        throw new IOException("上传内容校验失败，未提交目标");
+                }
                 if (target.Stamp != null)
                 {
                     if (stamp.User != target.Stamp.User || stamp.Group != target.Stamp.Group) throw new IOException("无法保留旧目标的所有者或组，未提交覆盖");
                     short mode = short.Parse(Convert.ToString((int)target.Stamp.Mode, 8), System.Globalization.CultureInfo.InvariantCulture);
-                    try { await Step("设置临时文件的权限", () => Metadata(t => Task.Run(() => { d.Source.Client.ChangePermissions(temp, mode); return true; }, t), token)); }
-                    catch (TimeoutException) { d.Source.Dispose(); throw; }
-                    catch (OperationCanceledException) { d.Source.Dispose(); throw; }
+                    await Step("设置临时文件的权限", async () => { await RunBoundedMutationAsync(d, t => d.Source.Client.SetPermissionsRawAsync(temp, mode, t), token); return true; });
                     var modeSet = await Step("读取临时文件的属性", () => Stat(d.Source, temp, token));
                     if (modeSet == null || modeSet.Mode != target.Stamp.Mode) throw new IOException("服务器未保留目标权限，未提交覆盖");
                     // Nothing but the mode changed since the content was checked.
@@ -186,36 +536,127 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
             catch (SftpException e) { committing = false; throw new IOException(byPath ? "服务器明确拒绝提交（" + SshTrace.Plain(e.Message, 200) + "），未删除旧目标；不会以删除再改名回退" : "服务器明确拒绝提交，未删除旧目标；不会以删除再改名回退", e); }
             catch (Exception e) { try { d.Source.Dispose(); } catch { } throw new CommitUncertainException("提交回执未确认；原来源已停止文件操作，请核对目标与临时文件，不能当作成功或自动重试", e); }
             created = false;
+            return copied.Hash;
         }
-        finally { if (staging != null) { try { await staging.DisposeAsync(); } catch { } } if (created && !committing) { using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(5)); try { await CheckDirectory(d, cleanup.Token); await d.Source.Client.RemoveRawAsync(temp, cleanup.Token); } catch (Exception e) { throw new IOException("未提交目标；临时上传项清理未确认：" + temp, e); } } }
+        catch (Exception ex)
+        {
+            primaryError = ex;
+            throw;
+        }
+        finally
+        {
+            bool channelUnreliable = primaryError is TimeoutException or SshConnectionException or Renci.SshNet.SshSubsystemEndedException;
+            if (channelUnreliable && !ct.IsCancellationRequested && !d.Source.Closed.IsCancellationRequested)
+            {
+                try { d.Source.Dispose(); } catch { }
+            }
+            if (staging != null)
+            {
+                await CloseStreamOnCleanupAsync(staging, d.Source, options.MetadataTimeout);
+            }
+            if (created && !committing && d.Source.IsAvailable)
+            {
+                double maxCleanupMs = primaryError is TimeoutException or SshException ? 1000 : 5000;
+                using var cleanup = CancellationTokenSource.CreateLinkedTokenSource(d.Source.Closed);
+                cleanup.CancelAfter(TimeSpan.FromMilliseconds(Math.Clamp(options.MetadataTimeout.TotalMilliseconds, 200, maxCleanupMs)));
+                try
+                {
+                    await CheckDirectory(d, cleanup.Token);
+                    await d.Source.Client.RemoveRawAsync(temp, cleanup.Token);
+                }
+                catch (Exception e)
+                {
+                    if (primaryError == null)
+                    {
+                        throw new IOException("未提交目标；临时上传项清理未确认：" + temp, e);
+                    }
+                }
+            }
+        }
     }
+
     /// <summary>Whether the server says what this open file is (FSTAT); only its refusal counts as no.</summary>
     async Task<bool> HandleAnswers(SftpFileStream open, CancellationToken token)
     {
         try { await Metadata(t => open.ReadHandleAttributesAsync(t), token); return true; }
         catch (SftpException e) when (e is not SftpPathNotFoundException) { return false; }
     }
+
     public async Task DownloadAsync(DownloadPlan plan, IProgress<TransferProgress> progress, CancellationToken ct)
     {
         using var reservation = await FileReservations.AcquireAsync(new[] { plan.Directory.Source }, ct);
         var d = plan.Directory; if (plan.Input.Stamp is not { Regular: true, Link: false }) throw new IOException("下载源不是普通文件");
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, d.Source.Closed); lifetime.CancelAfter(options.OverallTimeout); var token = lifetime.Token;
         string temp = Path.Combine(Path.GetDirectoryName(plan.Target.Path)!, ".forterm-download-" + Guid.NewGuid().ToString("N")); bool created = false, committing = false; string? temporaryId = null;
+        SftpFileStream? remoteInput = null;
+        Exception? primaryError = null;
         try
         {
             await CheckLocal(plan.Target, token); await CheckRemote(d, plan.Input, token); if (plan.Target.Stamp != null && !plan.ReplaceApproved) throw new IOException("未明确确认覆盖本地文件");
-            var fileOptions = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, BufferSize = 32768, Options = FileOptions.Asynchronous }; if (!OperatingSystem.IsWindows()) fileOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            var fileOptions = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, BufferSize = 65536, Options = FileOptions.Asynchronous }; if (!OperatingSystem.IsWindows()) fileOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             (long Bytes, string Hash) copied;
-            await using (var input = await Metadata(t => d.Source.Client.OpenRawAsync(plan.Input.Path, FileMode.Open, FileAccess.Read, t), token))
-            await using (var output = new FileStream(temp, fileOptions)) { created = true; temporaryId = LocalStamp.Read(temp)!.Id; copied = await Copy(input, output, plan.Input.Stamp.Length, progress, token); output.Flush(true); }
+            remoteInput = await Metadata(t => d.Source.Client.OpenRawAsync(plan.Input.Path, FileMode.Open, FileAccess.Read, t), token);
+            remoteInput.PrimeKnownReadLength(plan.Input.Stamp.Length, 32);
+            await using (var output = new FileStream(temp, fileOptions))
+            {
+                created = true;
+                temporaryId = LocalStamp.Read(temp)!.Id;
+                try
+                {
+                    copied = await Copy(remoteInput, output, plan.Input.Stamp.Length, progress, token);
+                }
+                catch (TimeoutException)
+                {
+                    try { d.Source.Dispose(); } catch { }
+                    throw;
+                }
+                output.Flush(true);
+            }
+            await CloseStreamBoundedAsync(remoteInput, d.Source, options.MetadataTimeout, token);
+            remoteInput = null;
+
             progress.Report(new(copied.Bytes, plan.Input.Stamp.Length, "校验内容"));
-            if (LocalStamp.Read(temp)?.Id != temporaryId || copied.Hash != plan.Input.Hash || await HashLocal(temp, token) != copied.Hash) throw new IOException("下载内容校验失败，未提交目标");
+            var tempStamp = LocalStamp.Read(temp);
+            if (tempStamp?.Id != temporaryId || tempStamp?.Length != copied.Bytes)
+                throw new IOException("下载内容校验失败，未提交目标");
+            if (plan.Input.Hash != null && copied.Hash != plan.Input.Hash)
+                throw new IOException("下载内容校验失败，未提交目标");
+            if (!options.MetadataOnlyVerification && await HashLocal(temp, token) != copied.Hash)
+                throw new IOException("下载内容校验失败，未提交目标");
+
             if (!OperatingSystem.IsWindows() && plan.Target.Stamp != null) File.SetUnixFileMode(temp, (UnixFileMode)plan.Target.Stamp.Mode);
             await CheckRemote(d, plan.Input, token); await CheckLocal(plan.Target, token); token.ThrowIfCancellationRequested(); Available(d);
             progress.Report(new(copied.Bytes, plan.Input.Stamp.Length, "提交中")); committing = true;
             try { File.Move(temp, plan.Target.Path, plan.Target.Stamp != null); } catch (Exception e) { if (File.Exists(temp)) { committing = false; throw new IOException("本地提交被拒绝，未删除旧目标", e); } throw new CommitUncertainException("本地提交结果未确认；请核对原文件和临时文件，不自动重试", e); }
             created = false;
         }
-        finally { if (created && !committing) { try { var remaining = LocalStamp.Read(temp); if (remaining != null && remaining.Id != temporaryId) throw new IOException("临时路径归属已变化，不删除替换项"); File.Delete(temp); } catch (Exception e) { throw new IOException("未提交目标；临时下载项清理未确认：" + temp, e); } } }
+        catch (Exception ex)
+        {
+            primaryError = ex;
+            throw;
+        }
+        finally
+        {
+            if (remoteInput != null)
+            {
+                await CloseStreamOnCleanupAsync(remoteInput, d.Source, options.MetadataTimeout);
+            }
+            if (created && !committing)
+            {
+                try
+                {
+                    var remaining = LocalStamp.Read(temp);
+                    if (remaining != null && remaining.Id != temporaryId) throw new IOException("临时路径归属已变化，不删除替换项");
+                    File.Delete(temp);
+                }
+                catch (Exception e)
+                {
+                    if (primaryError == null)
+                    {
+                        throw new IOException("未提交目标；临时下载项清理未确认：" + temp, e);
+                    }
+                }
+            }
+        }
     }
 }

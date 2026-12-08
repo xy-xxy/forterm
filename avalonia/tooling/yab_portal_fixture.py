@@ -8,8 +8,11 @@ Prints one JSON line {"port", "fingerprint"} and then answers commands on stdin:
 Environment:
   YAB_ENCRYPT: "1" (default, constant.encrpt = 1) or "0" (constant.encrpt = 0, plaintext JSON bodies).
   YAB_RDP_METHOD: "2" (default, MSTSC) or "1"/"0" (H5).
+  YAB_REQUIRE_CONFIG_NONCE: "0" (default) or "1" (require timestamp + nonce even on initial authService/config, returning HTTP 400 + Date).
   YAB_FAIL: "", "vcode", "need-verify", "edit-pwd", "cookie-only-edit-pwd", "post-login-config",
-            "bind-token", "advise-token", "expired", "code-expired", "double-auth", "no-rdp-client".
+            "bind-token", "advise-token", "expired", "code-expired", "double-auth", "no-rdp-client",
+            "login-http-400", "config-http-400-html", "config-no-timestamp",
+            "login-delete-cookie-expires", "login-delete-cookie-maxage", "login-semi-before-path".
 """
 import base64, datetime, hashlib, http.server, ipaddress, json, os, re, secrets, shutil, ssl, sys, tempfile, threading, time, urllib.parse
 from cryptography import x509
@@ -26,6 +29,7 @@ USER, PASSWORD, TARGET_PASSWORD = 'synthetic-user', 'synthetic-password', 'synth
 YAB_ENCRYPT = os.getenv('YAB_ENCRYPT', '1')
 YAB_RDP_METHOD = os.getenv('YAB_RDP_METHOD', '2')
 YAB_FAIL = os.getenv('YAB_FAIL', '')
+YAB_REQUIRE_CONFIG_NONCE = os.getenv('YAB_REQUIRE_CONFIG_NONCE', '0') == '1'
 
 HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
 INT_RE = re.compile(r'^-?\d+$')
@@ -114,6 +118,7 @@ stats = {
     'calls': [],
     'badHeaders': [],
     'badEncryption': [],
+    'configNonceRejects': 0,
     'logins': 0,
     'logouts': 0,
     'searches': [],
@@ -203,24 +208,74 @@ class YabPortal(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get('Content-Length') or 0)
         return self.rfile.read(length).decode('utf-8') if length > 0 else ''
 
-    def auth_cookie(self):
+    def parse_cookies(self):
         jar = {}
+        has_duplicate = False
         for raw_header in (self.headers.get_all('Cookie') or []):
             for part in raw_header.split(';'):
-                if '=' in part:
-                    k, v = part.strip().split('=', 1)
-                    jar[k] = v
-        return jar.get('YAB_AUTH_TOKEN')
+                stripped = part.strip()
+                if not stripped:
+                    continue
+                if '=' not in stripped:
+                    has_duplicate = True
+                    continue
+                k, v = stripped.split('=', 1)
+                k = k.strip()
+                if k in jar:
+                    has_duplicate = True
+                jar[k] = v.strip()
+        return jar, has_duplicate
 
-    def check_replay_headers(self, path: str) -> bool:
+    def cookies(self) -> dict:
+        jar, _ = self.parse_cookies()
+        return jar
+
+    def auth_cookie(self):
+        return self.cookies().get('YAB_AUTH_TOKEN')
+
+    def check_browser_headers(self, path: str) -> bool:
+        port = self.server.server_address[1]
+        expected_origin = f'https://127.0.0.1:{port}'
+        expected_referer = f'https://127.0.0.1:{port}/'
+        accept = self.headers.get('Accept') or ''
+        accept_lang = self.headers.get('Accept-Language') or ''
+        content_type = self.headers.get('Content-Type') or ''
+        user_agent = self.headers.get('User-Agent') or ''
+        jar, has_dup_cookie = self.parse_cookies()
+        ok = (
+            not has_dup_cookie
+            and self.headers.get('Origin') == expected_origin
+            and self.headers.get('Referer') == expected_referer
+            and accept == 'application/json, text/plain, */*'
+            and accept_lang == 'zh-CN,zh;q=0.9'
+            and content_type == 'application/json;charset=UTF-8'
+            and jar.get('YAB_LANGUAGE') == '1'
+            and user_agent.startswith('Mozilla/5.0')
+        )
+        if not ok:
+            with lock:
+                stats['badHeaders'].append(path)
+            return False
+        return True
+
+    def check_replay_headers(self, path: str) -> str:
         ts_raw = self.headers.get('timestamp')
         nonce = self.headers.get('nonce')
         now_ms = int(time.time() * 1000)
         with lock:
-            if not session['issued_timestamp']:
+            if not session['issued_timestamp'] and not YAB_REQUIRE_CONFIG_NONCE:
                 if nonce and HEX64_RE.fullmatch(nonce):
                     used_nonces.add(nonce)
-                return True
+                return 'ok'
+            if (
+                YAB_REQUIRE_CONFIG_NONCE
+                and not session['issued_timestamp']
+                and path == '/3.0/authService/config'
+                and ts_raw is None
+                and nonce is None
+            ):
+                stats['configNonceRejects'] += 1
+                return 'missing_config_nonce'
             ok = (
                 ts_raw is not None
                 and INT_RE.fullmatch(ts_raw.strip()) is not None
@@ -231,9 +286,9 @@ class YabPortal(http.server.BaseHTTPRequestHandler):
             )
             if not ok:
                 stats['badHeaders'].append(path)
-                return False
+                return 'bad'
             used_nonces.add(nonce)
-            return True
+            return 'ok'
 
     def parse_plain_envelope(self, raw: str, path: str):
         trimmed = raw.lstrip()
@@ -280,7 +335,7 @@ class YabPortal(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlsplit(self.path)
         with lock:
             stats['calls'].append('GET ' + u.path)
-        if u.path.startswith('/3.0/') and not self.check_replay_headers(u.path):
+        if u.path.startswith('/3.0/') and self.check_replay_headers(u.path) != 'ok':
             return self.reply(51, '非法请求头')
         if u.path in ('/', '/index.html'):
             return self.send_raw(200, '<html><head><title>YAB</title></head><body><div id="app"></div></body></html>', 'text/html;charset=UTF-8')
@@ -299,7 +354,16 @@ class YabPortal(http.server.BaseHTTPRequestHandler):
             stats['calls'].append('POST ' + u.path)
         if not u.path.startswith('/3.0/'):
             return self.send_raw(404, 'not found', 'text/plain;charset=UTF-8')
-        if not self.check_replay_headers(u.path):
+        if not self.check_browser_headers(u.path):
+            return self.send_raw(400, json.dumps({'code': 400, 'message': '缺少必要请求头'}, ensure_ascii=False))
+        replay_state = self.check_replay_headers(u.path)
+        if replay_state == 'missing_config_nonce':
+            return self.send_raw(400, json.dumps({'code': 400, 'message': "Required request header 'timestamp' is not present"}, ensure_ascii=False))
+        if replay_state != 'ok':
+            with lock:
+                issued = session['issued_timestamp']
+            if YAB_REQUIRE_CONFIG_NONCE and not issued:
+                return self.send_raw(400, json.dumps({'code': 400, 'message': '非法时间戳或重放头'}, ensure_ascii=False))
             return self.reply(51, '非法请求头')
 
         if u.path in ('/3.0/authService/config', '/3.0/authService/login'):
@@ -346,6 +410,21 @@ class YabPortal(http.server.BaseHTTPRequestHandler):
         return self.reply(404, '接口不存在', status=404)
 
     def handle_config(self, _b: dict):
+        if YAB_FAIL == 'config-http-400-html':
+            return self.send_raw(
+                400,
+                '<html><head><title>400 Bad Request - Gateway 198.51.100.77 https://198.51.100.77:8443/waf?k=sec_tok_1234567890abcdef</title></head><body>blocked</body></html>',
+                'text/html;charset=UTF-8',
+            )
+        if YAB_FAIL == 'config-no-timestamp':
+            return self.send_raw(
+                200,
+                json.dumps({
+                    'code': 0,
+                    'msg': '成功',
+                    'data': {'constant': {'encrpt': 1, 'isNeedVCode': 0}, 'sys': {}},
+                }, ensure_ascii=False),
+            )
         with lock:
             session['issued_timestamp'] = True
             has_cookie = session['cookie'] is not None
@@ -360,6 +439,15 @@ class YabPortal(http.server.BaseHTTPRequestHandler):
         })
 
     def handle_login(self, b: dict, path: str):
+        if YAB_FAIL == 'login-http-400':
+            return self.send_raw(
+                400,
+                '\ufeff' + json.dumps({
+                    'status': 400,
+                    'error': 'Bad Request',
+                    'message': 'Missing header at https://198.51.100.42:8443/3.0/authService/login from 198.51.100.99 pwd=Secret12 token=AbCdEfGh1234567890SecretTokenXYZ',
+                }, ensure_ascii=False),
+            )
         username = b.get('username')
         pwd_cipher = b.get('pwd')
         if not isinstance(username, str) or not isinstance(pwd_cipher, str):
@@ -372,13 +460,26 @@ class YabPortal(http.server.BaseHTTPRequestHandler):
             with lock:
                 stats['badEncryption'].append(path)
             return self.reply(301, '用户名或密码错误')
+        if YAB_FAIL == 'login-delete-cookie-expires':
+            return self.reply(304, '请输入图形验证码', {}, headers={
+                'Set-Cookie': 'YAB_AUTH_TOKEN=deleted_by_expires_token_value; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; ; Secure; HttpOnly',
+            })
+        if YAB_FAIL == 'login-delete-cookie-maxage':
+            return self.reply(304, '请输入图形验证码', {}, headers={
+                'Set-Cookie': 'YAB_AUTH_TOKEN=deleted_by_maxage_token_value; Path=/; Max-Age=0; ; Secure; HttpOnly',
+            })
         if YAB_FAIL == 'need-verify':
             return self.reply(304, '请输入图形验证码')
         if username != USER or pwd_plain != PASSWORD:
             return self.reply(301, '用户名或密码错误')
 
-        cookie = secrets.token_hex(16)
-        headers = {'Set-Cookie': f'YAB_AUTH_TOKEN={cookie}; Path=/'}
+        cookie = ''.join(secrets.choice(TOKEN_ALPHABET) for _ in range(80))
+        set_cookie_val = (
+            f'YAB_AUTH_TOKEN={cookie}; ; Path=/; secure; Secure; HttpOnly'
+            if YAB_FAIL == 'login-semi-before-path'
+            else f'YAB_AUTH_TOKEN={cookie}; Path=/; secure; ; Secure; HttpOnly'
+        )
+        headers = {'Set-Cookie': set_cookie_val}
         if YAB_FAIL == 'cookie-only-edit-pwd':
             with lock:
                 session['cookie'] = cookie
@@ -519,7 +620,10 @@ class YabPortal(http.server.BaseHTTPRequestHandler):
             session['cookie'] = None
             session['token'] = None
             session['expired_mode'] = None
-        return self.reply(0, '成功')
+            session['issued_timestamp'] = False
+        return self.reply(0, '成功', headers={
+            'Set-Cookie': 'YAB_AUTH_TOKEN=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; ; Max-Age=0; Secure; HttpOnly',
+        })
 
 
 def main():

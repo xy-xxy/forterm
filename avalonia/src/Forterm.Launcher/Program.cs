@@ -9,7 +9,18 @@ if(!File.Exists(executable))return Fail(2,"在这个文件夹里找不到 Forter
 var info=new ProcessStartInfo(executable){UseShellExecute=false,WorkingDirectory=AppContext.BaseDirectory};
 info.ArgumentList.Add(entry=="xftp"?"--entry=xftp":"--entry=xshell");
 foreach(string arg in args)info.ArgumentList.Add(arg);
-try{using var process=Process.Start(info);if(process==null)return Fail(3,"Forterm.exe 没有启动。");process.WaitForExit();return process.ExitCode==4?Fail(4,"正在运行的 Forterm 没有接收这次打开。\n\n请关掉这个提示，再从控制器点一次；如果一直这样，请先关闭 Forterm。"):process.ExitCode;}
+try
+{
+    using var process=Process.Start(info);
+    if(process==null)return Fail(3,"Forterm.exe 没有启动。");
+    if(OperatingSystem.IsWindows())
+    {
+        try{if(process.Id>0)_=AllowSetForegroundWindow((uint)process.Id);}
+        catch{}
+    }
+    process.WaitForExit();
+    return process.ExitCode==4?Fail(4,"正在运行的 Forterm 没有接收这次打开。\n\n请关掉这个提示，再从控制器点一次；如果一直这样，请先关闭 Forterm。"):process.ExitCode;
+}
 catch(Exception e){return Fail(3,"Forterm.exe 没有启动："+e.Message);}
 
 // A controller shows nothing when the program it started ends at once, so the user is told why. Never the arguments:
@@ -26,6 +37,7 @@ int Fail(int code,string text)
     return code;
 }
 [System.Runtime.InteropServices.DllImport("user32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]static extern int MessageBoxW(nint owner,string text,string caption,uint type);
+[System.Runtime.InteropServices.DllImport("user32.dll",SetLastError=true)][return:System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]static extern bool AllowSetForegroundWindow(uint dwProcessId);
 
 // Only when the starter asked for hidden or minimised (STARTF_USESHOWWINDOW with SW_HIDE, SW_SHOWMINIMIZED, SW_MINIMIZE,
 // SW_SHOWMINNOACTIVE or SW_FORCEMINIMIZE): otherwise nothing is to be taken, and nothing is created.

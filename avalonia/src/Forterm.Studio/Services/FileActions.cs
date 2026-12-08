@@ -17,7 +17,7 @@ public enum TransferKind { Upload, Download, Operation }
 public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, IStudioInteraction ui, DirectoryLister list, Action<string> refresh, string title, SharedSshSession? shell = null)
 {
     public const int MaxItems = 2000, MaxDepth = 32;
-    readonly SafeTransfers safe = new();
+    readonly SafeTransfers safe = new(TransferPolicy.StudioDefault);
     readonly RemoteFileOperations ops = new();
     readonly PermissionService permissions = new();
     readonly SudoPermissionService privileged = new();
@@ -79,12 +79,12 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
         foreach (string local in localFiles)
         {
             string name = ValidName(Path.GetFileName(local));
-            var input = await safe.CaptureLocalAsync(local, ct);
+            var input = safe.CaptureLocalMetadata(local);
             if (input.Stamp is not { Directory: false }) throw new IOException($"“{name}”不是普通文件，未上传");
             if (Sftp is { } sftp)
             {
                 var directory = await safe.CaptureDirectoryAsync(sftp, remoteDirectory, ct);
-                var target = await safe.CaptureRemoteAsync(directory, name, ct);
+                var target = await safe.CaptureRemoteMetadataAsync(directory, name, ct);
                 bool replace = false;
                 if (target.Stamp is { } existing)
                 {
@@ -98,10 +98,11 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
             }
             else if (Ftp is { } ftp)
             {
+                var ftpInput = await safe.CaptureLocalAsync(local, ct);
                 var directory = await ftp.CaptureDirectoryAsync(remoteDirectory, ct);
                 var target = await ftp.CaptureAsync(directory, name, ct);
                 if (target.Stamp != null) throw new IOException($"“{name}”已存在：FTP 没有安全覆盖，请改名后上传");
-                Enqueue(TransferKind.Upload, name, directory.Path, async (p, t) => await ftp.UploadAsync(new FtpUploadPlan(directory, target, input), p, t), remoteDirectory);
+                Enqueue(TransferKind.Upload, name, directory.Path, async (p, t) => await ftp.UploadAsync(new FtpUploadPlan(directory, target, ftpInput), p, t), remoteDirectory);
             }
             else throw new NotSupportedException("来源协议不支持上传");
             queued++;
@@ -287,16 +288,17 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
     async Task UploadNewCoreAsync(string remoteDirectory, string local, IProgress<TransferProgress> progress, CancellationToken ct)
     {
         string name = Path.GetFileName(local);
-        var input = await safe.CaptureLocalAsync(local, ct);
         if (Sftp is { } sftp)
         {
+            var input = safe.CaptureLocalMetadata(local);
             var directory = await safe.CaptureDirectoryAsync(sftp, remoteDirectory, ct);
-            var target = await safe.CaptureRemoteAsync(directory, name, ct);
+            var target = await safe.CaptureRemoteMetadataAsync(directory, name, ct);
             if (target.Stamp != null) throw new IOException($"{Join(directory.Path, name)} 已存在，未覆盖");
             await safe.UploadAsync(new UploadPlan(directory, target, input, false), progress, ct);
         }
         else if (Ftp is { } ftp)
         {
+            var input = await safe.CaptureLocalAsync(local, ct);
             var directory = await ftp.CaptureDirectoryAsync(remoteDirectory, ct);
             var target = await ftp.CaptureAsync(directory, name, ct);
             if (target.Stamp != null) throw new IOException($"{Join(directory.Path, name)} 已存在，未覆盖");
@@ -308,7 +310,7 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
 
     public async Task<bool> DownloadFileAsync(FileNodeViewModel node, string localPath, CancellationToken ct)
     {
-        var target = await safe.CaptureLocalAsync(localPath, ct);
+        var target = Sftp != null ? safe.CaptureLocalMetadata(localPath) : await safe.CaptureLocalAsync(localPath, ct);
         bool replace = false;
         if (target.Stamp is { } existing)
         {
@@ -319,7 +321,7 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
         if (Sftp is { } sftp)
         {
             var directory = await safe.CaptureDirectoryAsync(sftp, node.ParentPath, ct);
-            var input = await safe.CaptureRemoteAsync(directory, node.Name, ct);
+            var input = await safe.CaptureRemoteMetadataAsync(directory, node.Name, ct);
             if (input.Stamp is not { Regular: true, Link: false }) throw new IOException("只能下载普通文件；链接和特殊文件不跟随");
             var plan = new DownloadPlan(directory, input, target, replace);
             Enqueue(TransferKind.Download, node.Name, directory.Path, (p, t) => safe.DownloadAsync(plan, p, t), null);
@@ -446,13 +448,13 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
 
     async Task DownloadNewCoreAsync(string remote, string local, IProgress<TransferProgress> progress, CancellationToken ct)
     {
-        var target = await safe.CaptureLocalAsync(local, ct);
+        var target = Sftp != null ? safe.CaptureLocalMetadata(local) : await safe.CaptureLocalAsync(local, ct);
         if (target.Stamp != null) throw new IOException(local + " 已存在，未覆盖");
         string name = Path.GetFileName(remote);
         if (Sftp is { } sftp)
         {
             var directory = await safe.CaptureDirectoryAsync(sftp, Parent(remote), ct);
-            var input = await safe.CaptureRemoteAsync(directory, name, ct);
+            var input = await safe.CaptureRemoteMetadataAsync(directory, name, ct);
             await safe.DownloadAsync(new DownloadPlan(directory, input, target, false), progress, ct);
         }
         else if (Ftp is { } ftp)

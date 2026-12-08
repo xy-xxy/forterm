@@ -1,3 +1,6 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
 using Forterm.Studio.Services.Bastion;
 using Xunit;
@@ -230,13 +233,17 @@ public sealed class TenantlessPortalTests
     /// <summary>Only "用户名+密码" was recorded: any other way to log in is named and not attempted, and a second step the
     /// portal asks for after the password is not attempted either (that half login is left again).</summary>
     [Theory]
-    [InlineData("FORT_AUTH_CODE", "16-", "认证方式（代码 16-）还没有适配", 0, 0)]
-    [InlineData("FORT_AUTH_CODE", "128-2-4", "USB Key", 0, 0)]
-    [InlineData("FORT_CODE_INCLUDE", "64", "第二步验证（短信验证码）", 1, 1)]
-    [InlineData("FORT_CODE_INCLUDE", "8", "第二步验证（二步验证码）", 1, 1)]
-    public async Task OtherWaysToLogInAreSaid(string setting, string value, string said, int logins, int logouts)
+    [InlineData("FORT_AUTH_CODE", "16-", "4", "认证方式（代码 16-）还没有适配", 0, 0)]
+    [InlineData("FORT_AUTH_CODE", "128--2", "", "认证方式（代码 128--2）还没有适配", 0, 0)]
+    [InlineData("FORT_AUTH_CODE", "128-2-4", "4", "USB Key", 0, 0)]
+    [InlineData("FORT_AUTH_CODE", "128-2-4", "", "认证方式（代码 128-2-4）还没有适配", 0, 0)]
+    [InlineData("FORT_AUTH_CODE", "128-2-", "4", "USB Key", 0, 0)]
+    [InlineData("FORT_AUTH_CODE", "2-128", "4", "USB Key", 0, 0)]
+    [InlineData("FORT_CODE_INCLUDE", "64", "4", "第二步验证（短信验证码）", 1, 1)]
+    [InlineData("FORT_CODE_INCLUDE", "8", "4", "第二步验证（二步验证码）", 1, 1)]
+    public async Task OtherWaysToLogInAreSaid(string setting, string value, string mode2, string said, int logins, int logouts)
     {
-        using var fort = Fort((setting, value), ("FORT_MODE2", "4"));
+        using var fort = Fort((setting, value), ("FORT_MODE2", mode2));
         using var portal = Portal(fort);
         using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         Assert.Contains(said, (await Assert.ThrowsAsync<FortPortalException>(() => portal.LoginAsync("", User, Password, NoCode, ct.Token))).Message);
@@ -245,6 +252,191 @@ public sealed class TenantlessPortalTests
         Assert.False(portal.IsSignedIn);
         // A user the portal does not know has no way at all.
         Assert.Contains("没有给出这个账号的认证方式", (await Assert.ThrowsAsync<FortPortalException>(() => portal.LoginAsync("", "someone-else", Password, NoCode, ct.Token))).Message);
+    }
+
+    [Theory]
+    [InlineData("2-", "", true)]
+    [InlineData("2-", "4", true)]
+    [InlineData("2", "", true)]
+    [InlineData("2", "4", true)]
+    [InlineData("128-2-", "", true)]
+    [InlineData("128-2", "", true)]
+    [InlineData("2-128-", "", true)]
+    [InlineData("2-128", "0", true)]
+    [InlineData("128-2-", "4", false)]
+    [InlineData("2-128-", "4", false)]
+    [InlineData("2-128", "4", false)]
+    [InlineData("128--2", "", false)]
+    [InlineData("-128-2", "", false)]
+    [InlineData("128-2--", "", false)]
+    [InlineData("128-2-4", "", false)]
+    [InlineData("128-2-4", "4", false)]
+    [InlineData("128-", "", false)]
+    [InlineData("16-", "", false)]
+    [InlineData("8-", "", false)]
+    [InlineData("", "", false)]
+    public void PasswordAuthenticationIncludesOptionalUsbKeyFallbackOnly(string how, string mode2, bool allowed) =>
+        Assert.Equal(allowed, FortPortal.IsPasswordAuthentication(how, mode2));
+
+    [Fact]
+    public async Task OriginAndRefererPreserveIpv6BracketsAndEncodeIdnToAscii()
+    {
+        Assert.Equal(("https://bastion.example", "https://bastion.example/fort/"),
+            FortPortal.HeaderEndpoints(new Uri("https://bastion.example:443/fort/login")));
+        Assert.Equal(("https://127.0.0.1:8443", "https://127.0.0.1:8443/fort/"),
+            FortPortal.HeaderEndpoints(new Uri("https://synthetic-u:synthetic-p@127.0.0.1:8443/fort/login")));
+        Assert.Equal(("https://[::1]:8443", "https://[::1]:8443/fort/"),
+            FortPortal.HeaderEndpoints(new Uri("https://[::1]:8443/fort/login")));
+        Assert.Equal(("https://[2001:db8::1]", "https://[2001:db8::1]/fort/"),
+            FortPortal.HeaderEndpoints(new Uri("https://[2001:db8::1]/fort/login")));
+        using (var ipv6Portal = new FortPortal(new Uri("https://[2001:db8::1]:8443/fort/login"), null))
+        {
+            Assert.Equal("[2001:db8::1]", ipv6Portal.Host);
+            Assert.Equal("https://[2001:db8::1]:8443", ipv6Portal.OriginHeader);
+            Assert.Equal("https://[2001:db8::1]:8443/fort/login", ipv6Portal.CurrentReferer);
+        }
+
+        var idnEndpoints = FortPortal.HeaderEndpoints(new Uri("https://堡垒机.example:8443/fort/login"));
+        Assert.True(Ascii.IsValid(idnEndpoints.Origin));
+        Assert.True(Ascii.IsValid(idnEndpoints.RefererBase));
+        Assert.StartsWith("https://xn--", idnEndpoints.Origin, StringComparison.Ordinal);
+        Assert.EndsWith(".example:8443", idnEndpoints.Origin, StringComparison.Ordinal);
+        Assert.Equal(idnEndpoints.Origin + "/fort/", idnEndpoints.RefererBase);
+
+        // End-to-end over real SocketsHttpHandler + TLS to local loopback with an IDN URI: headers never throw for non-ASCII.
+        using var fort = Fort();
+        using var idnPortal = new FortPortal(
+            new Uri($"https://堡垒机.example:{fort.Port}/fort/login"),
+            fort.Fingerprint,
+            time: null,
+            connect: async (_, ct) =>
+            {
+                var tcp = new TcpClient();
+                await tcp.ConnectAsync(IPAddress.Loopback, fort.Port, ct);
+                return tcp.GetStream();
+            });
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await idnPortal.LoginAsync("", User, Password, NoCode, cts.Token);
+        Assert.True(idnPortal.IsSignedIn);
+        await idnPortal.LogoutAsync(cts.Token);
+        Assert.All(Strings(fort, "origins"), o => { Assert.True(Ascii.IsValid(o)); Assert.StartsWith("https://xn--", o, StringComparison.Ordinal); });
+        Assert.All(Strings(fort, "referers"), r => { Assert.True(Ascii.IsValid(r)); Assert.StartsWith("https://xn--", r, StringComparison.Ordinal); });
+        Clean(fort);
+    }
+
+    [Theory]
+    [InlineData("1000000000005", "", true)]
+    [InlineData("1000000000024", "", true)]
+    [InlineData("1000000000025", "", true)]
+    [InlineData("1000000000026", "", true)]
+    [InlineData("1000000000027", "", true)]
+    [InlineData("1000000000028", "", true)]
+    [InlineData("1000000000048", "", true)]
+    [InlineData("1000000000049", "", true)]
+    [InlineData("1000000000050", "", true)]
+    [InlineData("1000000000075", "", true)]
+    [InlineData("1000000000999", "Windows", true)]
+    [InlineData("1000000000999", "windows", true)]
+    [InlineData("1000000000076", "gch", false)]
+    [InlineData("1000000000045", "Unix", false)]
+    [InlineData("", "", false)]
+    public void WindowsResourcesAreRecognizedAcrossAllCatalogTypes(string typeId, string typeCode, bool isWindows) =>
+        Assert.Equal(isWindows, FortPortal.IsWindowsResource(typeId, typeCode));
+
+    /// <summary>Full live-recording compatibility mode: pathless dual FORTSESSIONID cookies, empty login/abc body, optional
+    /// USB Key + SM3 password auth ("128-2-" with mode2 != "4"), Origin/Referer headers without UserInfo, CRLF-padded vip,
+    /// Kylin ("gch") vs Windows Server 2016 ("1000000000028") classification, and preset-account no-pass SSH/SFTP/RDP.</summary>
+    [Fact]
+    public async Task LiveCompatibilityModeLogsInClassifiesMixedOsAndOpensNoPassSessions()
+    {
+        using var fort = Fort(
+            ("FORT_COOKIE_NO_PATH", "1"),
+            ("FORT_ABC_EMPTY", "1"),
+            ("FORT_MIXED_OS", "1"),
+            ("FORT_VNC", "1"),
+            ("FORT_FAIL", "no-pass"),
+            ("FORT_LOGIN_METHOD", "null"),
+            ("FORT_AUTH_CODE", "128-2-"),
+            ("FORT_MODE2", ""),
+            ("FORT_VIP", "\uFEFF127.0.0.1\r\n"));
+        using var portal = new FortPortal(new Uri($"https://synthetic-u:synthetic-p@127.0.0.1:{fort.Port}/fort/login"), fort.Fingerprint);
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        await portal.LoginAsync("", User, Password, NoCode, ct.Token);
+        Assert.True(portal.IsSignedIn);
+
+        string expectedOrigin = $"https://127.0.0.1:{fort.Port}";
+        string loginReferer = $"https://127.0.0.1:{fort.Port}/fort/login";
+        string rootReferer = $"https://127.0.0.1:{fort.Port}/fort/";
+        string ssoReferer = $"https://127.0.0.1:{fort.Port}/fort/operation/sso/sso";
+
+        var page = await portal.ListAsync("", 1, 20, ct.Token);
+        var kylin = page.Assets.Single(a => a.Name == "synthetic-kylin-01");
+        Assert.Equal(("1000000000076", "银河麒麟", true, true, false, true), (kylin.TypeId, kylin.TypeName, kylin.CanSsh, kylin.CanSftp, kylin.CanDesktop, kylin.CanVnc));
+
+        var win2016 = page.Assets.Single(a => a.Name == "synthetic-win2016-01");
+        Assert.Equal(("1000000000028", "Windows Server 2016", false, false, true, false), (win2016.TypeId, win2016.TypeName, win2016.CanSsh, win2016.CanSftp, win2016.CanDesktop, win2016.CanVnc));
+
+        var accOnly = page.Assets.Single(a => a.Name == "acc_only");
+        Assert.Equal(["root", "corp/admin"], accOnly.Accounts.Select(a => a.Name));
+        Assert.All(accOnly.Accounts, a => Assert.False(a.AsksForCredentials));
+
+        var fixedFlags = new List<bool>();
+        Task<FortCredentials?> ProvideTarget(FortAccount a, bool fixedName, CancellationToken _)
+        {
+            fixedFlags.Add(fixedName);
+            return Task.FromResult<FortCredentials?>(new(a.Name, "synthetic-target"));
+        }
+
+        var ssh = await portal.OpenAsync(accOnly, accOnly.Accounts[0], files: false, ProvideTarget, ct.Token);
+        Assert.Equal(("0f8fad5b-d9cb-469f-a165-70867728950e", "127.0.0.1", 2222, "192.0.2.99"), (ssh.Sid, ssh.Host, ssh.Port, ssh.Target));
+
+        var sftp = await portal.OpenAsync(accOnly, accOnly.Accounts[0], files: true, ProvideTarget, ct.Token);
+        Assert.Equal(("0f8fad5b-d9cb-469f-a165-70867728950e", "127.0.0.1", 2222, "192.0.2.99"), (sftp.Sid, sftp.Host, sftp.Port, sftp.Target));
+
+        var kylinSsh = await portal.OpenAsync(kylin, kylin.Accounts[0], files: false, ProvideTarget, ct.Token);
+        Assert.Equal("192.0.2.97", kylinSsh.Target);
+
+        var desktop = await portal.OpenDesktopAsync(win2016, win2016.Accounts[0], "1920*1080", ProvideTarget, ct.Token);
+        Assert.Equal(("0f8fad5b-d9cb-469f-a165-70867728950e", "127.0.0.1", 12025, "192.0.2.98"), (desktop.Sid, desktop.Host, desktop.Port, desktop.Target));
+
+        Assert.Equal([true, true, true, true], fixedFlags);
+        Assert.Equal(["root", "root", "root", "Administrator"], Strings(fort, "credentials"));
+        Clean(fort);
+
+        await portal.LogoutAsync(ct.Token);
+        Assert.False(portal.IsSignedIn);
+        Assert.Equal(1, fort.Stats().GetProperty("logouts").GetInt32());
+        Clean(fort);
+
+        var calls = Strings(fort, "calls");
+        int postCount = calls.Count(c => c.StartsWith("POST ", StringComparison.Ordinal));
+        int httpCount = calls.Count(c => c.StartsWith("GET ", StringComparison.Ordinal) || c.StartsWith("POST ", StringComparison.Ordinal));
+
+        var origins = Strings(fort, "origins");
+        Assert.Equal(postCount, origins.Count);
+        Assert.All(origins, o => Assert.Equal(expectedOrigin, o));
+        Assert.All(Strings(fort, "userAgents"), ua => Assert.StartsWith("Forterm-Studio/", ua));
+
+        // Exact Referer progression: GET /fort/login has none; next 8 requests (5 pre-login POSTs + isWarn + setReload2 + GET /fort/)
+        // carry /fort/login; GET /fort/operation/sso/sso carries /fort/; all remaining requests carry /fort/operation/sso/sso.
+        var referers = Strings(fort, "referers");
+        Assert.Equal(httpCount - 1, referers.Count);
+        Assert.Equal(Enumerable.Repeat(loginReferer, 8), referers.Take(8));
+        Assert.Equal(rootReferer, referers[8]);
+        Assert.NotEmpty(referers.Skip(9));
+        Assert.All(referers.Skip(9), r => Assert.Equal(ssoReferer, r));
+
+        // If the portal still enforces a second factor after an optional-USB-Key password login, Studio logs out cleanly
+        // while keeping Referer at /fort/login (never claiming /fort/operation/sso/sso before entering it).
+        using var stepFort = Fort(("FORT_AUTH_CODE", "2-128-"), ("FORT_MODE2", ""), ("FORT_CODE_INCLUDE", "64"));
+        using var stepPortal = Portal(stepFort);
+        var stepErr = await Assert.ThrowsAsync<FortPortalException>(() => stepPortal.LoginAsync("", User, Password, NoCode, ct.Token));
+        Assert.Contains("第二步验证（短信验证码）", stepErr.Message);
+        Assert.Equal(1, stepFort.Stats().GetProperty("logins").GetInt32());
+        Assert.Equal(1, stepFort.Stats().GetProperty("logouts").GetInt32());
+        string stepLoginReferer = $"https://127.0.0.1:{stepFort.Port}/fort/login";
+        Assert.All(Strings(stepFort, "referers"), r => Assert.Equal(stepLoginReferer, r));
     }
 
     /// <summary>With codeInclude1 "2" the page checks the password against the portal's policy and its list of passwords

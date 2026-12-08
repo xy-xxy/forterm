@@ -142,6 +142,14 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
 
     // ---------- the account list of a machine ----------
 
+    internal static bool PresetMatches(FortAccount preset, string loginUser)
+    {
+        string a = preset.Name.Trim(), b = loginUser.Trim();
+        return a.Length > 0 && b.Length > 0
+            && (string.Equals(a, b, StringComparison.Ordinal)
+                || string.Equals(FortPortal.PageFill(a), FortPortal.PageFill(b), StringComparison.Ordinal));
+    }
+
     internal IReadOnlyList<BastionChoice> ChoicesFor(FortAsset asset)
     {
         var list = new List<BastionChoice>();
@@ -150,6 +158,12 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
         {
             foreach (var login in account.Logins) list.Add(new("login:" + login.Id, login.Label, user, login));
             list.Add(new("ask", user.Name + "（每次输入）", user, null));
+        }
+        else
+        {
+            foreach (var login in account.Logins)
+                if (asset.Accounts.FirstOrDefault(a => !a.AsksForCredentials && PresetMatches(a, login.User)) is { } matchedPreset)
+                    list.Add(new("login:" + login.Id, login.Label, matchedPreset, login));
         }
         return list;
     }
@@ -418,21 +432,29 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>The target's own account and password, where the portal wants them: a kept login of "目标主机凭据" for the
-    /// <c>$user</c> account, otherwise asked; never kept. For VNC (<paramref name="vnc"/>) the account may be left empty, as
-    /// the page's question allows (it wants the password only).</summary>
+    /// <c>$user</c> account or a matching preset account without a kept portal password, otherwise asked; never kept. For VNC
+    /// (<paramref name="vnc"/>) the account may be left empty, as the page's question allows (it wants the password only).</summary>
     async Task<FortCredentials?> AskTargetAsync(FortAsset asset, BastionChoice choice, FortAccount account, bool fixedName, CancellationToken ct, bool vnc = false)
     {
         string target = $"{asset.Name}（{asset.Ip}）";
         // A kept login: its password from the credential store, nothing asked.
-        if (!fixedName && choice.Login is { } chosenLogin)
+        if (choice.Login is { } chosenLogin)
         {
-            // As it is now: edited meanwhile, its new user goes with its password; removed, nothing kept is sent.
-            if (this.account.Logins.FirstOrDefault(l => l.Id == chosenLogin.Id) is { } login)
+            var currentLogins = (store.Find(this.account.Id) ?? this.account).Logins;
+            // As it is now: edited meanwhile, its new user goes with its password (or must still match a preset account); removed, nothing kept is sent.
+            if (currentLogins.FirstOrDefault(l => l.Id == chosenLogin.Id) is { } login)
             {
-                string? kept = await credentials.AccountSecretAsync(login.Id, BastionLogin.SecretKind, ct);
-                StillOpen();
-                if (kept is { Length: > 0 }) return new FortCredentials(login.User, kept);
-                target += $"（凭据“{login.Label}”的密码不在系统凭据中）";
+                if (fixedName && !PresetMatches(account, login.User))
+                {
+                    target += $"（凭据“{login.Label}”的用户名与账号 {account.Name} 不一致）";
+                }
+                else
+                {
+                    string? kept = await credentials.AccountSecretAsync(login.Id, BastionLogin.SecretKind, ct);
+                    StillOpen();
+                    if (kept is { Length: > 0 }) return new FortCredentials(fixedName ? account.Name : login.User, kept);
+                    target += $"（凭据“{login.Label}”的密码不在系统凭据中）";
+                }
             }
             else target += $"（凭据“{chosenLogin.Label}”已删除）";
         }

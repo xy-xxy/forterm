@@ -18,7 +18,9 @@ keypath=os.path.join(root.name,'synthetic-user-key.pem')
 os.mkdir(os.path.join(root.name,'a'));os.mkdir(os.path.join(root.name,'b'))
 if algorithm=='ed25519':open(keypath,'wb').write(encoded)
 else:userkey.write_private_key_file(keypath,password='synthetic-phrase' if os.getenv('FIXTURE_KEY_ENCRYPTED')=='1' else None)
-counts={'connections':0,'auth':0,'passwordRequests':0,'keyChecks':0,'openModes':[],'shells':0,'sftp':0,'forwarded':0,'globals':0,'lstats':0,'resizes':[],'resizesDetailed':[],'ptyRequests':[],'frameMarkers':{},'input':[],'sudoPrompts':0,'sudoPasswordBytes':0,'execs':0,'commands':[],'lists':[],'env':[],'negotiated':[],'opens':[],'ptyModes':[],'incomplete':0,'mkdirModes':[]}
+counts={'connections':0,'auth':0,'passwordRequests':0,'keyChecks':0,'openModes':[],'shells':0,'sftp':0,'forwarded':0,'globals':0,'lstats':0,'resizes':[],'resizesDetailed':[],'ptyRequests':[],'frameMarkers':{},'input':[],'sudoPrompts':0,'sudoPasswordBytes':0,'execs':0,'commands':[],'lists':[],'env':[],'negotiated':[],'opens':[],'ptyModes':[],'incomplete':0,'mkdirModes':[],'sftpReads':0,'sftpReadBytes':0,'sftpReadOpens':0,'sftpWrites':0,'sftpWriteBytes':0,'sftpFileCloses':0,'maxInFlightWrites':0,'hungOps':[]}
+in_flight_writes=0
+hang_on_override=None
 lock=threading.Lock()
 transports=[]
 shell_channels=[]
@@ -62,10 +64,15 @@ def _odd_channel_open(self,m):
 paramiko.Transport._parse_channel_open=_odd_channel_open
 def snapshot():
  with lock:
-  result=dict(counts);result['activeTransports']=sum(1 for t in transports if t.is_active());return result
+  result=dict(counts);result['activeTransports']=sum(1 for t in transports if t.is_active());result['openWriters']=len(writing);return result
 def studio_monitor(n):
  """Synthetic Studio monitor probe output; counters grow with each call."""
  return ('FTS1\nOS\nNAME="Ubuntu"\nVERSION="24.04.5 LTS (Noble Numbat)"\nID=ubuntu\nPRETTY_NAME="Ubuntu 24.04.5 LTS"\n'
+  'SYS\nARCH=x86_64\nKERNEL=5.15.0-125-generic\nHOST=studio-node-01\n'
+  'Architecture:             x86_64\nVendor ID:                GenuineIntel\n'
+  'Model name:               Intel(R) Xeon(R) Gold 6248R CPU @ 3.00GHz\n'
+  'Socket(s):                1\nCore(s) per socket:       2\nThread(s) per core:       1\n'
+  'Hypervisor vendor:        KVM\n'
   'TZ\nCST +0800\nUPTIME\n%d.5 10.0\nLOAD\n0.10 0.20 0.30 1/100 1000\n'
   'CPU\ncpu %d 0 %d %d 0 0 0 0 0 0\ncpu0 %d 0 10 %d 0 0 0 0 0 0\ncpu1 %d 0 10 %d 0 0 0 0 0 0\n'
   'MEM\nMemTotal: 8000000 kB\nMemFree: 2000000 kB\nMemAvailable: 5000000 kB\nBuffers: 500000 kB\nCached: 2000000 kB\nSReclaimable: 500000 kB\nSwapTotal: 1000000 kB\nSwapFree: 1000000 kB\n'
@@ -276,21 +283,32 @@ def gone(path):
 writing=set()
 def hidden(local):return os.getenv('FIXTURE_HIDE_OPEN')=='1' and local in writing
 class Handle(paramiko.SFTPHandle):
+ def __init__(self,flags=0):
+  super().__init__(flags);self.io_lock=threading.Lock()
  written=False
+ def read(self,offset,length):
+  with self.io_lock:r=super().read(offset,length)
+  if isinstance(r,(bytes,bytearray)):
+   with lock:counts['sftpReadBytes']+=len(r)
+  return r
  def write(self,offset,data):
   self.written=True
-  return super().write(offset,data)
+  with lock:counts['sftpWriteBytes']+=len(data)
+  with self.io_lock:return super().write(offset,data)
  writer=False
  def close(self):
-  if self.writer:
-   with lock:writing.discard(self.path)
-  return super().close()
- def stat(self):return attributes(os.fstat(self.readfile.fileno()),self.path)
+  with lock:
+   counts['sftpFileCloses']+=1
+   if self.writer:writing.discard(self.path)
+  with self.io_lock:return super().close()
+ def stat(self):
+  with self.io_lock:return attributes(os.fstat(self.readfile.fileno()),self.path)
  def chattr(self,attr):
-  try:
-   if attr.st_mode is not None:set_mode(self.path,attr.st_mode,self.readfile.fileno())
-   return paramiko.SFTP_OK
-  except OSError as e:return paramiko.SFTPServer.convert_errno(e.errno)
+  with self.io_lock:
+   try:
+    if attr.st_mode is not None:set_mode(self.path,attr.st_mode,self.readfile.fileno())
+    return paramiko.SFTP_OK
+   except OSError as e:return paramiko.SFTPServer.convert_errno(e.errno)
 class DirectoryHandle(paramiko.SFTPHandle):
  def __init__(self,path):
   super().__init__();self.path=path;self.fd=None
@@ -306,6 +324,15 @@ class DirectoryHandle(paramiko.SFTPHandle):
   if self.fd is not None:os.close(self.fd)
   return super().close()
 class FixtureSFTPServer(paramiko.SFTPServer):
+ def __init__(self,*args,**kwargs):
+  self._send_lock=threading.Lock()
+  super().__init__(*args,**kwargs)
+ def _send_packet(self,t,packet):
+  with self._send_lock:return super()._send_packet(t,packet)
+ def _hang_until_closed(self,what):
+  with lock:counts['hungOps'].append(what)
+  end_hang=time.time()+30
+  while not self.sock.closed and time.time()<end_hang:time.sleep(0.05)
  def _open_folder(self,request,path):
   files=self.server.list_folder(path)
   if isinstance(files,list):
@@ -313,7 +340,42 @@ class FixtureSFTPServer(paramiko.SFTPServer):
    except OSError as e:self._send_status(request,paramiko.SFTPServer.convert_errno(e.errno))
   else:self._send_status(request,files)
  def _process(self,kind,request,msg):
-  from paramiko.sftp import CMD_REALPATH,CMD_MKDIR
+  global in_flight_writes
+  from paramiko.sftp import CMD_REALPATH,CMD_MKDIR,CMD_READ,CMD_WRITE,CMD_CLOSE
+  if kind==CMD_READ:
+   with lock:counts['sftpReads']+=1
+  elif kind==CMD_WRITE:
+   with lock:counts['sftpWrites']+=1
+  hang_spec=hang_on_override if hang_on_override is not None else os.getenv('FIXTURE_HANG_ON','')
+  hang_targets={x.strip() for x in hang_spec.split(',') if x.strip()}
+  if kind==CMD_READ and 'read' in hang_targets:
+   self._hang_until_closed('read');return
+  if kind==CMD_WRITE and 'write' in hang_targets:
+   self._hang_until_closed('write');return
+  if kind==CMD_CLOSE and 'close' in hang_targets:
+   at=msg.packet.tell();close_handle=msg.get_binary();msg.packet.seek(at)
+   if close_handle in self.file_table:
+    self._hang_until_closed('close');return
+  write_delay_ms=int(os.getenv('FIXTURE_WRITE_DELAY_MS','0') or '0')
+  if kind==CMD_WRITE and write_delay_ms>0:
+   handle=msg.get_binary();offset=msg.get_int64();data=msg.get_binary()
+   target_handle=self.file_table.get(handle)
+   if target_handle is None:
+    self._send_status(request,paramiko.SFTP_BAD_MESSAGE,'Invalid handle');return
+   with lock:
+    in_flight_writes+=1
+    if in_flight_writes>counts['maxInFlightWrites']:counts['maxInFlightWrites']=in_flight_writes
+   delay_sec=(write_delay_ms+(request%3)*2)/1000.0
+   def delayed_write(req=request,h=target_handle,off=offset,buf=data,wait_s=delay_sec):
+    global in_flight_writes
+    try:
+     time.sleep(wait_s)
+     code=h.write(off,buf)
+     if not self.sock.closed:self._send_status(req,code)
+    except Exception:pass
+    finally:
+     with lock:in_flight_writes-=1
+   threading.Thread(target=delayed_write,daemon=True).start();return
   # As OpenSSH's sftp-server: a request shorter than its attributes say is a fatal parse error, and the channel ends
   # without an answer (paramiko itself would pad it with zeros).
   if kind==CMD_MKDIR and not complete_attributes(msg):
@@ -438,7 +500,9 @@ class Files(paramiko.SFTPServerInterface):
   try:return attributes(os.lstat(self.local(path)),self.local(path))
   except OSError as e:return paramiko.SFTPServer.convert_errno(e.errno)
  def open(self,path,flags,attr):
-  with lock:counts['openModes'].append(attr.st_mode)
+  with lock:
+   counts['openModes'].append(attr.st_mode)
+   if not (flags&os.O_WRONLY):counts['sftpReadOpens']+=1
   try:
    new=not os.path.exists(self.local(path));fd=os.open(self.local(path),flags,0o600)
    if new:set_mode(self.local(path),0o600,fd)
@@ -516,6 +580,16 @@ def accept():
   threading.Thread(target=handle,args=(s,),daemon=True).start()
 threading.Thread(target=accept,daemon=True).start()
 for line in sys.stdin:
+ if line.startswith('hang '):
+  hang_on_override=line[5:].strip()
+  print(json.dumps({'hangOn':hang_on_override}),flush=True)
+ if line.startswith('seed-bytes '):
+  import hashlib,random
+  _,rel,size_s,seed_s=line.rstrip('\n').split(' ',3)
+  size_n=int(size_s);rng=random.Random(int(seed_s));buf=rng.randbytes(size_n)
+  dst=os.path.join(root.name,rel);os.makedirs(os.path.dirname(dst),exist_ok=True)
+  with open(dst,'wb') as out:out.write(buf)
+  print(json.dumps({'seeded':rel,'size':size_n,'sha256':hashlib.sha256(buf).hexdigest()}),flush=True)
  if line.strip()=='large':
   with open(os.path.join(root.name,'a/large.bin'),'wb') as output:
    block=bytes(range(256))*128

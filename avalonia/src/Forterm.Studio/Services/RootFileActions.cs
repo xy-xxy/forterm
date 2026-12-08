@@ -10,7 +10,7 @@ namespace Forterm.Studio.Services;
 /// connection's queue. Uploads make new files only; an editor save replaces only the version that was opened.</summary>
 public sealed class RootFileActions(RootRelay relay, SftpLease sftp, TransferQueue queue, IStudioInteraction ui, string title, Action<string> refresh)
 {
-    readonly SafeTransfers safe = new();
+    readonly SafeTransfers safe = new(TransferPolicy.StudioDefault);
 
     public event Action<Guid, TransferKind>? Queued;
     public RootRelay Relay => relay;
@@ -32,7 +32,7 @@ public sealed class RootFileActions(RootRelay relay, SftpLease sftp, TransferQue
     public async Task<bool> DownloadFileAsync(FileNodeViewModel node, string localPath, CancellationToken ct)
     {
         if (!node.IsRegular) throw new IOException("只能下载普通文件；链接和特殊文件不跟随");
-        var target = await safe.CaptureLocalAsync(localPath, ct);
+        var target = safe.CaptureLocalMetadata(localPath);
         bool replace = false;
         if (target.Stamp is { } existing)
         {
@@ -48,7 +48,7 @@ public sealed class RootFileActions(RootRelay relay, SftpLease sftp, TransferQue
             try
             {
                 var directory = await safe.CaptureDirectoryAsync(sftp, RootRelay.Join(relay.Staging, staged[..staged.LastIndexOf('/')]), t);
-                var input = await safe.CaptureRemoteAsync(directory, "data", t);
+                var input = await safe.CaptureRemoteMetadataAsync(directory, "data", t);
                 await safe.DownloadAsync(new DownloadPlan(directory, input, target, replace), progress, t);
             }
             finally { await relay.ReleaseAsync(staged); }
@@ -67,19 +67,16 @@ public sealed class RootFileActions(RootRelay relay, SftpLease sftp, TransferQue
             if (Directory.Exists(local)) throw new IOException("root 模式下只能上传文件，不能上传文件夹");
             string name = FileActions.ValidName(Path.GetFileName(local));
             if (present.Contains(name)) { taken.Add(name); continue; }
-            var input = await safe.CaptureLocalAsync(local, ct);
+            var input = safe.CaptureLocalMetadata(local);
             if (input.Stamp is not { Directory: false } stamp) throw new IOException($"“{name}”不是本机的文件");
             Enqueue(TransferKind.Upload, name, remoteDirectory, async (progress, t) =>
             {
                 string staged = relay.NewStaged();
                 try
                 {
-                    // What root is to publish: the content of the local file (the upload checks that it did not change).
-                    string hash;
-                    await using (var read = new FileStream(local, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous)) hash = Convert.ToHexString(await SHA256.HashDataAsync(read, t));
                     var directory = await StagingAsync(t);
-                    var target = await safe.CaptureRemoteAsync(directory, staged, t);
-                    await safe.UploadAsync(new UploadPlan(directory, target, input, false), progress, t);
+                    var target = await safe.CaptureRemoteMetadataAsync(directory, staged, t);
+                    string hash = await safe.UploadWithHashAsync(new UploadPlan(directory, target, input, false), progress, t);
                     progress.Report(new(stamp.Length, stamp.Length, "提交中"));
                     await relay.InstallNewAsync(staged, remoteDirectory, name, stamp.Length, hash, t);
                 }
@@ -246,16 +243,14 @@ public sealed class RootFileActions(RootRelay relay, SftpLease sftp, TransferQue
             {
                 string packed = Path.Combine(folder, name + ".tar.gz");
                 await FileActions.PackAsync(localFolder, name, tree, packed, progress, t);
-                var input = await safe.CaptureLocalAsync(packed, t);
+                var input = safe.CaptureLocalMetadata(packed);
                 if (input.Stamp is not { Directory: false } stamp) throw new IOException("本机打包没有完成");
-                string hash;
-                await using (var read = new FileStream(packed, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous)) hash = Convert.ToHexString(await SHA256.HashDataAsync(read, t));
                 string staged = relay.NewStaged();
                 try
                 {
                     var directory = await StagingAsync(t);
-                    var target = await safe.CaptureRemoteAsync(directory, staged, t);
-                    await safe.UploadAsync(new UploadPlan(directory, target, input, false), progress, t);
+                    var target = await safe.CaptureRemoteMetadataAsync(directory, staged, t);
+                    string hash = await safe.UploadWithHashAsync(new UploadPlan(directory, target, input, false), progress, t);
                     progress.Report(new(stamp.Length, stamp.Length, "root 解开中"));
                     await relay.UnpackNewAsync(staged, remoteDirectory, name, stamp.Length, hash, t);
                 }
@@ -293,8 +288,8 @@ public sealed class RootFileActions(RootRelay relay, SftpLease sftp, TransferQue
                 try
                 {
                     var directory = await safe.CaptureDirectoryAsync(sftp, RootRelay.Join(relay.Staging, staged[..staged.LastIndexOf('/')]), t);
-                    var input = await safe.CaptureRemoteAsync(directory, "data", t);
-                    await safe.DownloadAsync(new DownloadPlan(directory, input, await safe.CaptureLocalAsync(archive, t), false), progress, t);
+                    var input = await safe.CaptureRemoteMetadataAsync(directory, "data", t);
+                    await safe.DownloadAsync(new DownloadPlan(directory, input, safe.CaptureLocalMetadata(archive), false), progress, t);
                 }
                 finally { await relay.ReleaseAsync(staged); }
                 await UnpackLocalAsync(archive, node.Name, localRoot, progress, tree.Bytes, t);
