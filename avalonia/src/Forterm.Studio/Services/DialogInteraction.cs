@@ -15,6 +15,9 @@ public sealed class DialogInteraction(Func<Window?> owner) : IStudioInteraction
     public Task<string[]?> AskCredentialsAsync(CredentialChallenge challenge, CancellationToken ct) =>
         Dispatcher.UIThread.InvokeAsync(() => AppLock.AskingAsync(() => CredentialDialog.AskAsync(owner(), challenge, "", ct)));
 
+    public Task<string?> AskCaptchaAsync(CaptchaQuestion question, CancellationToken ct) =>
+        Dispatcher.UIThread.InvokeAsync(() => AppLock.AskingAsync(() => CaptchaDialog.AskAsync(owner(), question, ct)));
+
     public Task<bool> ConfirmHostKeyAsync(HostKeyQuestion question, CancellationToken ct) =>
         Dispatcher.UIThread.InvokeAsync(() => AppLock.AskingAsync(() => HostKeyDialog.AskAsync(owner(), question, ct)));
 
@@ -98,6 +101,7 @@ public sealed class DialogInteraction(Func<Window?> owner) : IStudioInteraction
     public string? DesktopClientMissing(bool vnc, string vendor = Bastion.BastionVendor.Fort)
     {
         if (Bastion.BastionVendor.DesktopClient(vendor) is not { } spec) return "当前堡垒机类型不支持打开远程桌面或 VNC";
+        if (spec.OpensSessions) return ClientMissing(vnc ? "VNC" : "远程桌面", spec);
         if (OperatingSystem.IsMacOS())
         {
             if (!vnc && vendor == Bastion.BastionVendor.Fort)
@@ -107,14 +111,32 @@ public sealed class DialogInteraction(Func<Window?> owner) : IStudioInteraction
                 : $"Mac 上还不能打开远程桌面：远程桌面要交给堡垒机的客户端（{spec.ClientName}）打开，只能在 Windows 上用";
         }
         if (!OperatingSystem.IsWindows()) return $"远程桌面和 VNC 都要交给堡垒机的客户端（{spec.ClientName}）打开，只能在 Windows 上用";
-        // What the vendor's client registers under HKCR (e.g. isomp\shell\open\command → "…\sso.exe" "%1").
+        if (IsRegistered(spec)) return null;
+        return $"这台电脑上没有装堡垒机的客户端（{spec.ClientName}，堡垒机网页上可以下载），远程桌面和 VNC 都要交给它打开";
+    }
+
+    public string? SessionClientMissing(bool files, string vendor) =>
+        Bastion.BastionVendor.DesktopClient(vendor) is { OpensSessions: true } spec ? ClientMissing(files ? "SFTP" : "SSH", spec) : "当前堡垒机类型的 SSH 和 SFTP 不经过本地客户端";
+
+    /// <summary>A vendor whose client opens everything: says just what was clicked.</summary>
+    static string? ClientMissing(string what, Bastion.BastionVendor.DesktopClientSpec spec)
+    {
+        // Spaced as a Latin word is.
+        string open = char.IsAscii(what[0]) ? "打开 " + what : "打开" + what, subject = char.IsAscii(what[0]) ? what + " " : what;
+        if (!OperatingSystem.IsWindows()) return $"{(OperatingSystem.IsMacOS() ? "Mac 上" : "这个系统上")}还不能从这里{open}：{subject}要交给堡垒机的客户端（{spec.ClientName}）打开，只能在 Windows 上用";
+        return IsRegistered(spec) ? null : $"这台电脑上没有装堡垒机的客户端（{spec.ClientName}，请从堡垒机网页或管理员那里获取），{subject}要交给它打开";
+    }
+
+    /// <summary>What the vendor's client registers under HKCR (e.g. isomp\shell\open\command → "…\sso.exe" "%1").</summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    static bool IsRegistered(Bastion.BastionVendor.DesktopClientSpec spec)
+    {
         try
         {
             using var command = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(spec.WindowsRegistrySubKey);
-            if (command?.GetValue("") is string { Length: > 0 }) return null;
+            return command?.GetValue("") is string { Length: > 0 };
         }
-        catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { }
-        return $"这台电脑上没有装堡垒机的客户端（{spec.ClientName}，堡垒机网页上可以下载），远程桌面和 VNC 都要交给它打开";
+        catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { return false; }
     }
 
     public Task<string?> StartDesktopClientAsync(string address, string vendor = Bastion.BastionVendor.Fort) => Dispatcher.UIThread.InvokeAsync<string?>(() =>

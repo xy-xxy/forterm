@@ -17,7 +17,17 @@ public sealed record FortAsset(string Id, string Name, string Ip, string TypeId,
 /// <summary>An account of a resource. <see cref="AsksForCredentials"/> means: the user names the target's account and password
 /// when opening (for the fort portal's SSH and SFTP only <c>$user</c> is marked so; any other account may still need a password,
 /// see <see cref="FortPortal.OpenAsync"/>).</summary>
-public sealed record FortAccount(string Id, string Name, bool AsksForCredentials = false, int LoginType = 0);
+public record FortAccount(string Id, string Name, bool AsksForCredentials = false, int LoginType = 0)
+{
+    /// <summary>What this account opens; null: what its machine offers (<see cref="FortAsset.CanSsh"/> and the others), as
+    /// on the portals whose accounts are not tied to a protocol.</summary>
+    public virtual BastionAccess? Access => null;
+    /// <summary>How the account list of a machine names it, and what is remembered of it.</summary>
+    public virtual string ChoiceLabel => Name;
+    public virtual string ChoiceKey => Name;
+    /// <summary>Whether a login of "目标主机凭据" can be of use with it; false where the bastion always logs in by itself.</summary>
+    public virtual bool TakesLogin => true;
+}
 
 /// <summary>What the user typed for the target host: its account and password (they go to the portal, as the page sends
 /// them, and are not kept).</summary>

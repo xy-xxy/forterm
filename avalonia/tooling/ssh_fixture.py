@@ -18,8 +18,13 @@ keypath=os.path.join(root.name,'synthetic-user-key.pem')
 os.mkdir(os.path.join(root.name,'a'));os.mkdir(os.path.join(root.name,'b'))
 if algorithm=='ed25519':open(keypath,'wb').write(encoded)
 else:userkey.write_private_key_file(keypath,password='synthetic-phrase' if os.getenv('FIXTURE_KEY_ENCRYPTED')=='1' else None)
-counts={'connections':0,'auth':0,'passwordRequests':0,'keyChecks':0,'openModes':[],'shells':0,'sftp':0,'forwarded':0,'globals':0,'lstats':0,'resizes':[],'resizesDetailed':[],'ptyRequests':[],'frameMarkers':{},'input':[],'sudoPrompts':0,'sudoPasswordBytes':0,'execs':0,'commands':[],'lists':[],'env':[],'negotiated':[],'opens':[],'ptyModes':[],'incomplete':0,'mkdirModes':[],'sftpReads':0,'sftpReadBytes':0,'sftpReadOpens':0,'sftpWrites':0,'sftpWriteBytes':0,'sftpFileCloses':0,'maxInFlightWrites':0,'hungOps':[]}
+counts={'connections':0,'auth':0,'passwordRequests':0,'keyChecks':0,'openModes':[],'shells':0,'sftp':0,'forwarded':0,'globals':0,'lstats':0,'resizes':[],'resizesDetailed':[],'ptyRequests':[],'frameMarkers':{},'input':[],'sudoPrompts':0,'sudoPasswordBytes':0,'execs':0,'commands':[],'lists':[],'env':[],'negotiated':[],'opens':[],'ptyModes':[],'incomplete':0,'mkdirModes':[],'sftpReads':0,'sftpReadBytes':0,'sftpReadOpens':0,'sftpWrites':0,'sftpWriteBytes':0,'sftpFileCloses':0,'maxInFlightWrites':0,'hungOps':[],'sftpOutOfOrderWrites':0,'sftpMaxBacklog':0}
 in_flight_writes=0
+# FIXTURE_WRITE_PACE_MS (or the command 'pace <ms>'): how long each write keeps the file channel busy, so that everything the
+# client has sent waits in line, as behind a slow disk or line (FIXTURE_WRITE_DELAY_MS answers late but side by side). The
+# command 'stall-sftp': writes are not dealt with, nor anything after them, until 'resume-sftp'.
+write_pace_ms=float(os.getenv('FIXTURE_WRITE_PACE_MS','0') or '0')
+sftp_goes_on=threading.Event();sftp_goes_on.set()
 hang_on_override=None
 lock=threading.Lock()
 transports=[]
@@ -83,7 +88,9 @@ def studio_monitor(n):
   '    1 root     Ss    0.0  13000 Mon Nov 10 09:21:44 2026 /sbin/init\n 4300 synthetic R     3.1   2048 Sat Nov 22 15:40:00 2026 bash\n') % (
   1000+n*3, 1000+n*40, 100, 5000+n*60, 500+n*20, 2500+n*30, 500+n*20, 2500+n*30,
   1000+n*200, 2000+n*800, 50+n*10, 60+n*40, 100000+n*300000, 50000+n*120000)
-# FIXTURE_HOLD=1: the shell reads nothing until 'release-shell'. FIXTURE_WINDOW: how much it lets the client send ahead.
+# FIXTURE_HOLD=1: the shell reads nothing until 'release-shell'. FIXTURE_WINDOW: how much it lets the client send ahead, on
+# every channel; FIXTURE_SFTP_WINDOW: the same for tests that mean the file channel (it goes before FIXTURE_WINDOW; what a
+# channel is for is not known yet when its window is told). sftpMaxBacklog: the most that was waiting in a file channel.
 release_shell=threading.Event()
 class Server(paramiko.ServerInterface):
  def __init__(self):self.round=0;self.partial=False;self.destinations={}
@@ -345,7 +352,20 @@ class FixtureSFTPServer(paramiko.SFTPServer):
   if kind==CMD_READ:
    with lock:counts['sftpReads']+=1
   elif kind==CMD_WRITE:
-   with lock:counts['sftpWrites']+=1
+   # Where this piece begins must be where the last one of this file ended.
+   at=msg.packet.tell();written_handle=msg.get_binary();written_at=msg.get_int64();written=len(msg.get_binary());msg.packet.seek(at)
+   if not hasattr(self,'write_ends'):self.write_ends={}
+   with lock:
+    counts['sftpWrites']+=1
+    if written_at!=self.write_ends.get(written_handle,0):counts['sftpOutOfOrderWrites']+=1
+    counts['sftpMaxBacklog']=max(counts['sftpMaxBacklog'],len(self.sock.in_buffer))
+   self.write_ends[written_handle]=written_at+written
+   while not sftp_goes_on.wait(0.05):
+    with lock:counts['sftpMaxBacklog']=max(counts['sftpMaxBacklog'],len(self.sock.in_buffer))
+    if self.sock.closed:return
+   if write_pace_ms>0:
+    time.sleep(write_pace_ms/1000.0)
+    with lock:counts['sftpMaxBacklog']=max(counts['sftpMaxBacklog'],len(self.sock.in_buffer))
   hang_spec=hang_on_override if hang_on_override is not None else os.getenv('FIXTURE_HANG_ON','')
   hang_targets={x.strip() for x in hang_spec.split(',') if x.strip()}
   if kind==CMD_READ and 'read' in hang_targets:
@@ -552,7 +572,7 @@ def accept():
   except OSError:return
   with lock:counts['connections']+=1
   def handle(s):
-   t=paramiko.Transport(s,default_window_size=int(os.getenv('FIXTURE_WINDOW','2097152')));transports.append(t);t.add_server_key(key);t.set_subsystem_handler('sftp',RealSFTP) if os.getenv('FIXTURE_REAL_SFTP') else t.set_subsystem_handler('sftp',FixtureSFTPServer,Files)
+   t=paramiko.Transport(s,default_window_size=int(os.getenv('FIXTURE_SFTP_WINDOW') or os.getenv('FIXTURE_WINDOW','2097152')));transports.append(t);t.add_server_key(key);t.set_subsystem_handler('sftp',RealSFTP) if os.getenv('FIXTURE_REAL_SFTP') else t.set_subsystem_handler('sftp',FixtureSFTPServer,Files)
    try:
     server=Server();accepted_channels=[];t.start_server(server=server)
     with lock:counts['negotiated'].append({'kex':getattr(t,'fixture_kex',''),'hostKey':t.host_key_type,'cipher':t.remote_cipher})
@@ -580,6 +600,10 @@ def accept():
   threading.Thread(target=handle,args=(s,),daemon=True).start()
 threading.Thread(target=accept,daemon=True).start()
 for line in sys.stdin:
+ if line.startswith('pace '):
+  write_pace_ms=float(line[5:]);print(json.dumps({'pace':write_pace_ms}),flush=True)
+ if line.strip()=='stall-sftp':sftp_goes_on.clear();print(json.dumps({'stalled':True}),flush=True)
+ if line.strip()=='resume-sftp':sftp_goes_on.set();print(json.dumps({'resumed':True}),flush=True)
  if line.startswith('hang '):
   hang_on_override=line[5:].strip()
   print(json.dumps({'hangOn':hang_on_override}),flush=True)

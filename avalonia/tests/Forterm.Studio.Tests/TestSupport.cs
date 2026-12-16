@@ -96,6 +96,8 @@ internal sealed class LoopbackFixture : IDisposable
     public static LoopbackFixture Fort(IDictionary<string, string>? environment = null) => new("fort_portal_fixture.py", environment);
     /// <summary>A stand-in for a Yab (/3.0/) cloud bastion portal (HTTPS on 127.0.0.1, a certificate of its own).</summary>
     public static LoopbackFixture Yab(IDictionary<string, string>? environment = null) => new("yab_portal_fixture.py", environment);
+    /// <summary>A stand-in for a Huawei bastion portal (HTTPS on 127.0.0.1, a certificate of its own).</summary>
+    public static LoopbackFixture Huawei(IDictionary<string, string>? environment = null) => new("huawei_portal_fixture.py", environment);
 
     /// <summary>Counters recorded by the fixture (auth, shells, shell input as hex, forwards, TERM).</summary>
     public JsonElement Stats()
@@ -121,6 +123,17 @@ internal sealed class LoopbackFixture : IDisposable
         return read.Result;
     }
     public static LoopbackFixture Ftp() => new("ftp_fixture.py", null);
+
+    /// <summary>Holds the fixture's process or lets it go on; not on Windows. Not with a "kill" of its own: .NET is slow to
+    /// see a child end while another one is held.</summary>
+    public void Hold(bool held)
+    {
+        int signal = OperatingSystem.IsMacOS() ? (held ? 17 : 19) : (held ? 19 : 18); // SIGSTOP, SIGCONT
+        if (Kill(process.Id, signal) != 0) throw new InvalidOperationException("kill");
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "kill")]
+    static extern int Kill(int process, int signal);
 
     bool disposed;
 
@@ -207,6 +220,10 @@ internal sealed class ScriptedInteraction(params string[][] answers) : IStudioIn
     public List<bool> DesktopAsks { get; } = new();
     public List<(string Vendor, bool Vnc)> VendorDesktopAsks { get; } = new();
     public string? DesktopClientMissing(bool vnc, string vendor = Services.Bastion.BastionVendor.Fort) { DesktopAsks.Add(vnc); VendorDesktopAsks.Add((vendor, vnc)); return vnc ? VncMissing ?? DesktopMissing : DesktopMissing; }
+    /// <summary>Why the vendor's client could not open SSH or SFTP (null: it can), for vendors whose client opens them.</summary>
+    public string? SessionMissing { get; set; }
+    public List<(string Vendor, bool Files)> SessionAsks { get; } = new();
+    public string? SessionClientMissing(bool files, string vendor) { SessionAsks.Add((vendor, files)); return SessionMissing; }
     public Task<string?> StartDesktopClientAsync(string address, string vendor = Services.Bastion.BastionVendor.Fort)
     {
         if (Services.Bastion.BastionVendor.ValidateDesktopAddress(vendor, address) is { } invalid) return Task.FromResult<string?>(invalid);
@@ -241,6 +258,11 @@ internal sealed class ScriptedInteraction(params string[][] answers) : IStudioIn
         if (OnAsk != null) await OnAsk();
         return queue.Count > 0 ? (string[]?)queue.Dequeue().ToArray() : null;
     }
+
+    /// <summary>The captchas shown, and what the user answers to each (null, or none set: cancelled).</summary>
+    public List<CaptchaQuestion> Captchas { get; } = new();
+    public Func<CaptchaQuestion, CancellationToken, Task<string?>>? OnCaptcha { get; set; }
+    public Task<string?> AskCaptchaAsync(CaptchaQuestion question, CancellationToken ct) { Captchas.Add(question); return OnCaptcha?.Invoke(question, ct) ?? Task.FromResult<string?>(null); }
 
     public Task<bool> ConfirmHostKeyAsync(HostKeyQuestion question, CancellationToken ct)
     {

@@ -1,4 +1,6 @@
 ﻿using System;
+using System.Threading;
+using System.Threading.Tasks;
 
 using Renci.SshNet.Common;
 using Renci.SshNet.Messages.Connection;
@@ -108,6 +110,20 @@ namespace Renci.SshNet.Channels
         /// </para>
         /// </remarks>
         void SendData(byte[] data, int offset, int size);
+
+        /// <summary>
+        /// Forterm: sends the data as one uninterrupted run of SSH_MSG_CHANNEL_DATA messages, without holding a thread
+        /// while the remote window is used up.
+        /// </summary>
+        /// <param name="data">An array of <see cref="byte"/> containing the payload to send.</param>
+        /// <param name="offset">The zero-based offset in <paramref name="data"/> at which to begin taking data from.</param>
+        /// <param name="size">The number of bytes of <paramref name="data"/> to send.</param>
+        /// <param name="cancellationToken">The token to monitor for cancellation requests.</param>
+        /// <returns>
+        /// A task that completes once all of the data is sent. When it fails, either nothing was sent or the channel
+        /// is no longer open.
+        /// </returns>
+        Task SendDataAsync(byte[] data, int offset, int size, CancellationToken cancellationToken);
 
         /// <summary>
         /// Sends a SSH_MSG_CHANNEL_EOF message to the remote server.

@@ -25,6 +25,9 @@ public static class KeyboardFocus
     public static bool IsInField(Visual from) => TopLevel.GetTopLevel(from) is { } top && Now(top) is { } now
         && (now is TextBox || now.FindAncestorOfType<AvaloniaEdit.Editing.TextArea>(includeSelf: true) != null) && now.FindAncestorOfType<FlyoutPresenter>() == null;
 
+    /// <summary>Puts the keyboard into a field of the window the user is in; nothing when they are elsewhere.</summary>
+    public static void FocusText(TextBox box) { if (!IsElsewhere(box) && box.IsEffectivelyEnabled) box.Focus(); }
+
     /// <summary>An input method is composing in this box: the keys are its own.</summary>
     public static bool FindDescendantPreedit(this TextBox box) => box.GetVisualDescendants().OfType<Avalonia.Controls.Presenters.TextPresenter>().FirstOrDefault()?.PreeditText is { Length: > 0 };
 }

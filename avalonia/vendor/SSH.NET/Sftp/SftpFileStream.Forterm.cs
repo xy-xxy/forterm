@@ -137,43 +137,28 @@ namespace Renci.SshNet.Sftp
             return (int)optimal;
         }
 
-        /// <summary>Sends a single <c>SSH_FXP_WRITE</c> at <paramref name="serverOffset"/> and awaits its
-        /// <c>SSH_FXP_STATUS</c> acknowledgement. Runs dispatch off the caller's thread with <c>WaitAsync(ct)</c> so an
-        /// exhausted SSH channel window (<c>RemoteWindowSize == 0</c>) cannot block cancellation or idle timeouts.</summary>
-        public async Task WriteChunkAtAsync(ulong serverOffset, byte[] data, int offset, int length, CancellationToken ct)
+        /// <summary>Sends a single <c>SSH_FXP_WRITE</c> at <paramref name="serverOffset"/> and returns once it is on its
+        /// way; the task returned completes with the server's <c>SSH_FXP_STATUS</c>. One caller at a time: its pieces then
+        /// reach the server in order. <paramref name="data"/> is copied and may be used again after the first await. An
+        /// exhausted channel window is waited for without a thread, until <paramref name="ct"/> is cancelled.</summary>
+        public async Task<Task> QueueWriteChunkAtAsync(ulong serverOffset, ReadOnlyMemory<byte> data, CancellationToken ct)
         {
             ThrowIfNotWriteable();
-            ValidateBufferArguments(data, offset, length);
             ct.ThrowIfCancellationRequested();
             InvalidateReads();
             if (_writeBuffer.ActiveLength > 0)
             {
-                var flush = Task.Run(() => FlushAsync(ct), ct);
-                _ = flush.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-                await flush.WaitAsync(ct).ConfigureAwait(false);
+                await FlushAsync(ct).ConfigureAwait(false);
             }
 
-            if (length == 0)
+            if (data.IsEmpty)
             {
-                return;
+                return Task.CompletedTask;
             }
 
-            var work = Task.Run(() => _session.RequestWriteAsync(Handle, serverOffset, data, offset, length, ct), ct);
-            _ = work.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-            await work.WaitAsync(ct).ConfigureAwait(false);
-
-            long endOffset = checked((long)serverOffset + length);
-            long current = Interlocked.Read(ref _position);
-            while (endOffset > current)
-            {
-                long observed = Interlocked.CompareExchange(ref _position, endOffset, current);
-                if (observed == current)
-                {
-                    break;
-                }
-
-                current = observed;
-            }
+            var answer = await _session.QueueWriteAsync(Handle, serverOffset, data, ct).ConfigureAwait(false);
+            _position = Math.Max(_position, checked((long)serverOffset + data.Length));
+            return answer;
         }
 
         /// <summary>Seeds the read-ahead pipeline with an explicit known file length and bounded concurrency at the

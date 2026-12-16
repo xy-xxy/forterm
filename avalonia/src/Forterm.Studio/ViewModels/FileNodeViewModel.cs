@@ -58,7 +58,11 @@ public sealed class FileNodeViewModel : ObservableObject
     public bool IsExpanded
     {
         get => expanded;
-        set { if (Set(ref expanded, value) && value) _ = EnsureLoadedAsync(); }
+        set
+        {
+            if (!Set(ref expanded, value)) return;
+            if (value) _ = EnsureLoadedAsync(); else UnmarkPlaceholder();
+        }
     }
 
     public bool IsSelected { get => selected; set => Set(ref selected, value); }
@@ -96,8 +100,13 @@ public sealed class FileNodeViewModel : ObservableObject
         foreach (var child in Children) child.Conceal();
     }
 
+    /// <summary>"空目录" is about to go out of sight, or to be exchanged: it must not come back marked, because it would then
+    /// take the selection. (A row of that kind is always the only one.)</summary>
+    void UnmarkPlaceholder() { if (Children is [{ IsPlaceholder: true } note]) note.IsSelected = false; }
+
     void Fill()
     {
+        UnmarkPlaceholder();
         Merge(Children, listed!, e => new FileNodeViewModel(e, list!, lifetime, this), revealed);
         if (Children.Count == 0) Children.Add(Message(listed!.Count == 0 ? "空目录" : "只有隐藏文件", this));
     }
@@ -125,6 +134,7 @@ public sealed class FileNodeViewModel : ObservableObject
         {
             // Not the workspace closing: the listing timed out, or the file channel stopped. "加载中…" would stay for ever.
             filling?.Invoke();
+            UnmarkPlaceholder();
             Children.Clear();
             Children.Add(Message("读取没有完成：服务器没有回应，或文件通道已停止；收起再展开可以重试", this));
             loading = null;
@@ -132,6 +142,7 @@ public sealed class FileNodeViewModel : ObservableObject
         catch (Exception e)
         {
             filling?.Invoke();
+            UnmarkPlaceholder();
             Children.Clear();
             Children.Add(Message("读取失败：" + WorkspaceViewModel.Short(e.Message), this));
             loading = null;

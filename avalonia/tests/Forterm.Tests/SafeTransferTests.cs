@@ -96,4 +96,27 @@ public sealed class SafeTransferTests
   var second=queue.Add("second","other-source",(p,ct)=>{Interlocked.Increment(ref called);return Task.CompletedTask;});second.Cancel();release.SetResult();using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(5));
   while(queue.Snapshot().Any(s=>s.State is TransferState.Queued or TransferState.Running))await Task.Delay(5,timeout.Token);Assert.Equal(1,maximum);Assert.Equal(1,called);Assert.Equal(TransferState.Completed,queue.Snapshot().Single(s=>s.Id==first.Id).State);Assert.Equal(TransferState.Cancelled,queue.Snapshot().Single(s=>s.Id==second.Id).State);
  }
+ sealed class BlockingGate(ManualResetEventSlim entered,ManualResetEventSlim allowExit,ManualResetEventSlim exited):IDisposable
+ {
+  public void Dispose(){entered.Set();allowExit.Wait(TimeSpan.FromSeconds(10));exited.Set();}
+ }
+ [Fact]public async Task DisposeInBackgroundImmediatelyClosesSourceBeforeBackgroundReleaseCompletes()
+ {
+  using var s=await Scope.Open();using var entered=new ManualResetEventSlim();using var allowExit=new ManualResetEventSlim();using var exited=new ManualResetEventSlim();
+  var probe=new SftpLease(s.Files.Client,new BlockingGate(entered,allowExit,exited));
+  Assert.True(probe.IsAvailable);Assert.False(probe.Closed.IsCancellationRequested);
+  bool callbackRanSynchronously=false;using var reg=probe.Closed.Register(()=>callbackRanSynchronously=true);
+  try
+  {
+   probe.DisposeInBackground();
+   Assert.False(probe.IsAvailable);Assert.True(probe.Closed.IsCancellationRequested);Assert.True(callbackRanSynchronously);
+   Assert.True(entered.Wait(TimeSpan.FromSeconds(5),TestContext.Current.CancellationToken));Assert.False(exited.IsSet);
+   probe.Dispose();Assert.False(exited.IsSet);
+  }
+  finally
+  {
+   allowExit.Set();
+  }
+  Assert.True(exited.Wait(TimeSpan.FromSeconds(5),TestContext.Current.CancellationToken));
+ }
 }

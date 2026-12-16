@@ -71,14 +71,18 @@ public sealed partial class WorkspaceView : UserControl
             Dispatcher.UIThread.Post(() => { if (model is { IsActive: true } && KeyboardFocus.IsFree(this)) FocusContent(); }, DispatcherPriority.Background);
         }, Avalonia.Interactivity.RoutingStrategies.Bubble, handledEventsToo: true);
         var tree = this.FindControl<TreeView>("FileTree")!;
-        // Right-click selects the row under the pointer (or clears the selection on empty space),
-        // so the context menu acts on what the user clicked.
+        // Right-click selects the row under the pointer, so the context menu acts on what the user clicked ("空目录": on its
+        // directory). A click beside the rows, with either button, goes to the top; scrolling does not, and neither does a
+        // click with a key held. A left click on a row is the tree's own.
         tree.AddHandler(PointerPressedEvent, (_, e) =>
         {
-            if (!e.GetCurrentPoint(tree).Properties.IsRightButtonPressed || fileModel == null) return;
-            var item = (e.Source as Visual)?.FindAncestorOfType<TreeViewItem>(includeSelf: true);
-            if (item?.DataContext is FileNodeViewModel { IsPlaceholder: false } node) fileModel.SelectedNode = node;
-            else if (item == null) fileModel.SelectNothing();
+            if (fileModel == null) return;
+            var button = e.GetCurrentPoint(tree).Properties.PointerUpdateKind;
+            bool right = button == PointerUpdateKind.RightButtonPressed;
+            if (!right && (button != PointerUpdateKind.LeftButtonPressed || (e.KeyModifiers & (KeyModifiers.Shift | KeyModifiers.Control | KeyModifiers.Alt | KeyModifiers.Meta)) != 0)) return;
+            var at = e.Source as Visual;
+            if (at?.FindAncestorOfType<TreeViewItem>(includeSelf: true) is { } item) { if (right && item.DataContext is FileNodeViewModel node) fileModel.SelectedNode = node; }
+            else if (at?.FindAncestorOfType<ScrollBar>(includeSelf: true) == null) fileModel.SelectNothing();
         }, Avalonia.Interactivity.RoutingStrategies.Tunnel, handledEventsToo: true);
         // While the context menu is open, pwd follow must not move the selection it acts on.
         if (tree.ContextMenu is { } menu)
@@ -88,8 +92,15 @@ public sealed partial class WorkspaceView : UserControl
         }
         tree.DoubleTapped += (_, e) =>
         {
+            // The arrow has already taken both clicks.
+            if (IsOnChevron(e.Source)) return;
+            // Anywhere else in the row, also in front of the arrow, where it is moved in.
             var item = (e.Source as Visual)?.FindAncestorOfType<TreeViewItem>(includeSelf: true);
-            if (item?.DataContext is FileNodeViewModel { IsDirectory: true } node && e.Source is not ToggleButton) node.IsExpanded = !node.IsExpanded;
+            if (item?.DataContext is FileNodeViewModel { IsDirectory: true } node)
+            {
+                node.IsExpanded = !node.IsExpanded;
+                e.Handled = true;
+            }
             else if (item?.DataContext is FileNodeViewModel { IsFile: true } file && fileModel != null)
             {
                 fileModel.SelectedNode = file;
@@ -120,6 +131,13 @@ public sealed partial class WorkspaceView : UserControl
             e.Handled = true;
             if (tab.CloseCommand?.CanExecute(null) == true && !CloseGuard.Blocks(e)) tab.CloseCommand.Execute(null);
         }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+    }
+
+    /// <summary>On the arrow of a row: what was hit is something inside it, never the button itself.</summary>
+    static bool IsOnChevron(object? source)
+    {
+        for (var at = source as Visual; at is not (null or TreeViewItem); at = at.GetVisualParent()) if (at is ToggleButton) return true;
+        return false;
     }
 
     void RememberWidths() => model?.SavePreferences?.Invoke(p => p with { FilesWidth = filesWidth, MonitorWidth = monitorWidth });

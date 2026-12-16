@@ -617,5 +617,202 @@ class HarSummaryTests(unittest.TestCase):
             self.assertNotIn(secret, res.stdout)
 
 
+    def test_entry_file_names_stay_and_host_names_do_not(self):
+        har_path = os.path.join(self.tmp, 'entry.har')
+        sum_path = os.path.join(self.tmp, 'entry.txt')
+        base = 'https://portal.example.invalid:8443'
+        har = {'log': {'entries': [
+            make_entry(f'{base}/index.php/login/cas_conf?client_platform=web', mime='application/json', text='{"ok": "false"}'),
+            make_entry(f'{base}/login.jsp', started='2026-12-05T00:00:01.000Z'),
+            make_entry(f'{base}/portal.example.invalid/x', started='2026-12-05T00:00:02.000Z'),
+            make_entry(f'{base}/corp.lan/x', started='2026-12-05T00:00:03.000Z'),
+            make_entry(f'{base}/inner.corp.php/x', started='2026-12-05T00:00:04.000Z'),
+            make_entry(f'{base}/user123456789.php/x', started='2026-12-05T00:00:05.000Z'),
+            make_entry(f'{base}/index.php/login/login_redirect', status=302, started='2026-12-05T00:00:06.000Z',
+                       res_headers=[{'name': 'Location', 'value': f'{base}/index.php/dashboard'}]),
+        ]}}
+        with open(har_path, 'w', encoding='utf-8') as f: json.dump(har, f)
+        res = self.run_cli(har_path, sum_path)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with open(sum_path, encoding='utf-8') as f: summary = f.read()
+        self.assertIn('https://‹门户›/index.php/login/cas_conf', summary)
+        self.assertIn('https://‹门户›/login.jsp', summary)
+        self.assertIn('跳转到：https://‹门户›/index.php/dashboard', summary)
+        for secret in ('example.invalid', 'corp.lan', 'corp.php', 'inner', '123456789', '8443'):
+            self.assertNotIn(secret, summary)
+
+    def test_sso_launch_addresses_are_redacted(self):
+        har_path = os.path.join(self.tmp, 'sso.har')
+        sum_path = os.path.join(self.tmp, 'sso.txt')
+        scripts_dir = os.path.join(self.tmp, 'sso-scripts')
+        ticket = 'U1lOVEhFVElDX1NTT19USUNLRVQ/AbCd+Ef=='
+        har = {'log': {'entries': [
+            make_entry('https://portal.example.invalid/index.php/om/sso', method='POST', mime='text/html',
+                       text=json.dumps({'RetCode': '0', 'RetError': '', 'url': 'sso://' + ticket})),
+            make_entry('https://portal.example.invalid/index.php/om', started='2026-12-05T00:00:01.000Z', mime='text/html',
+                       text=f'<a href="sso://{ticket}">x</a>'),
+            make_entry('https://portal.example.invalid/js/a.js?back=' + 'sso%3A%2F%2F' + 'SYNTHETICTICKET', started='2026-12-05T00:00:02.000Z',
+                       mime='application/javascript', text='var a = function () {};'),
+        ]}}
+        with open(har_path, 'w', encoding='utf-8') as f: json.dump(har, f)
+        res = self.run_cli(har_path, sum_path, '--scripts', scripts_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with open(sum_path, encoding='utf-8') as f: summary = f.read()
+        with open(os.path.join(scripts_dir, 'manifest.txt'), encoding='utf-8') as f: manifest = f.read()
+        self.assertIn('"url": "网址(sso://‹票据›)"', summary)
+        self.assertIn('含启动地址 sso', summary)
+        self.assertIn('sso://‹票据›', manifest)
+        for secret in ('U1lOVEhFVElD', 'AbCd', 'SYNTHETICTICKET'):
+            self.assertNotIn(secret, summary)
+            self.assertNotIn(secret, manifest)
+
+    def test_scripts_served_from_js_directories_under_other_names(self):
+        har_path = os.path.join(self.tmp, 'js.har')
+        sum_path = os.path.join(self.tmp, 'js.txt')
+        scripts_dir = os.path.join(self.tmp, 'js-scripts')
+        code = 'function rc4(key, text) { return key + text; }'
+        js = 'application/javascript'
+        base = 'https://portal.example.invalid'
+        cases = [
+            # kept: JavaScript from /js/ without a .js name, and .jgz / .mjs anywhere
+            (f'{base}/js/components/login?v=1', 200, js, code, True),
+            (f'{base}/js/common/jquery.rc4.jgz', 200, 'application/x-javascript; charset=utf-8', code, True),
+            (f'{base}/assets/mod.mjs', 200, 'text/javascript', code, True),
+            (f'{base}/js/plain.js', 200, 'text/plain', code, True),
+            # not JavaScript, not from /js/, not 200, HTML, JSON
+            (f'{base}/js/components/page', 200, 'text/plain', 'SECRET_PLAIN', False),
+            (f'{base}/api/components/page', 200, js, 'SECRET_API()', False),
+            (f'{base}/js/components/old', 304, js, 'SECRET_304()', False),
+            (f'{base}/js/components/html', 200, js, '<!DOCTYPE html><p>SECRET_HTML</p>', False),
+            (f'{base}/js/components/json', 200, js, '{"user": "SECRET_JSON"}', False),
+            # a server-side file, and data dressed as a script
+            (f'{base}/js/user.php', 200, js, 'var who = function () { return "SECRET_PHP"; };', False),
+            (f'{base}/js/components/me', 200, js, 'var me = {"user": "SECRET_VAR"};', False),
+            (f'{base}/js/components/cb', 200, js, 'jQuery123_4({"user": "SECRET_JSONP"})', False),
+        ]
+        har = {'log': {'entries': [
+            make_entry(url, status=status, mime=mime, text=text, started=f'2026-12-05T00:00:{i:02d}.000Z')
+            for i, (url, status, mime, text, _) in enumerate(cases)
+        ]}}
+        with open(har_path, 'w', encoding='utf-8') as f: json.dump(har, f)
+        res = self.run_cli(har_path, sum_path, '--scripts', scripts_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        kept = sum(1 for c in cases if c[4])
+        self.assertIn(f'已提取 {kept} 个静态脚本', res.stdout)
+        names = sorted(n for n in os.listdir(scripts_dir) if n != 'manifest.txt')
+        # A name with dots could be a host's: "jquery.rc4" is written as "host4", as for *.js before.
+        self.assertEqual(names, ['001-login.js', '002-host4.js', '003-mod.js', '004-plain.js'])
+        everything = ''
+        for n in os.listdir(scripts_dir):
+            with open(os.path.join(scripts_dir, n), encoding='utf-8') as f: everything += f.read()
+        with open(sum_path, encoding='utf-8') as f: everything += f.read()
+        self.assertNotIn('SECRET_', everything)
+        self.assertNotIn('portal.example.invalid', everything)
+
+
+    def test_scripts_written_by_a_server_side_file_are_masked(self):
+        har_path = os.path.join(self.tmp, 'served.har')
+        sum_path = os.path.join(self.tmp, 'served.txt')
+        scripts_dir = os.path.join(self.tmp, 'served-scripts')
+        js = 'application/javascript'
+        base = 'https://portal.example.invalid'
+        token = '0123456789abcdef0123456789abcdef01234567'
+        code = (f'var login = {{ key: "{token}", url: "https://inner.example.invalid/a", ip: "198.51.100.7",\n'
+                'encode: function (p) { return "$1." + p; }, plain: \'ABCDEFGHJKMNPQRSTWXYZabcdefghkmn\' };')
+        har = {'log': {'entries': [
+            make_entry(f'{base}/js/login.js.php?t=1', mime=js, text=code),
+            make_entry(f'{base}/js/common/who.php', mime=js, text='var a = function () { return "SECRET_PHP"; };', started='2026-12-05T00:00:01.000Z'),
+        ]}}
+        with open(har_path, 'w', encoding='utf-8') as f: json.dump(har, f)
+        res = self.run_cli(har_path, sum_path, '--scripts', scripts_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('已提取 1 个静态脚本', res.stdout)
+        # What was left is said by its suffix only.
+        self.assertIn('没有提取的脚本（按后缀）：.php 1 个', res.stdout)
+        self.assertNotIn('who', res.stdout)
+        with open(os.path.join(scripts_dir, '001-host.js'), encoding='utf-8') as f: script = f.read()
+        self.assertIn('"‹令牌(40)›"', script)
+        self.assertIn('https://‹主机名›/a', script)
+        self.assertIn('return "$1." + p', script)
+        for secret in (token, 'inner.example', '198.51.100.7'):
+            self.assertNotIn(secret, script)
+
+    def test_server_script_path_info_never_bypasses_filtering_or_masking(self):
+        har_path = os.path.join(self.tmp, 'pathinfo.har')
+        sum_path = os.path.join(self.tmp, 'pathinfo.txt')
+        scripts_dir = os.path.join(self.tmp, 'pathinfo-scripts')
+        js = 'application/javascript'
+        base = 'https://portal.example.invalid'
+        token = 'abcdef0123456789abcdef0123456789abcdef01'
+        cases = [
+            f'{base}/js/user.php/info',
+            f'{base}/js/login.js.php/v1',
+            f'{base}/js/user.php/bundle.js',
+            f'{base}/index.php/js/login.js.php',
+            f'{base}/js/session.JSP/chunk.mjs',
+            f'{base}/js/auth.aspx/app.jgz',
+            f'{base}/js/gate.do/init.js',
+            f'{base}/js/sso.action/boot.js',
+        ]
+        entries = [
+            make_entry(url, mime=js, text=f'var leak = "SECRET_PATHINFO_{i}_{token}";', started=f'2026-12-05T00:00:{i:02d}.000Z')
+            for i, url in enumerate(cases)
+        ]
+        entries.append(make_entry(
+            f'{base}/js/clean.js.php?v=2',
+            mime=js,
+            text=f'var ok = {{ k: "{token}", u: "https://host.example.invalid/p", a: "198.51.100.42" }};',
+            started='2026-12-05T00:00:30.000Z',
+        ))
+        with open(har_path, 'w', encoding='utf-8') as f: json.dump({'log': {'entries': entries}}, f)
+        res = self.run_cli(har_path, sum_path, '--scripts', scripts_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('已提取 1 个静态脚本', res.stdout)
+        names = sorted(n for n in os.listdir(scripts_dir) if n != 'manifest.txt')
+        self.assertEqual(names, ['001-host.js'])
+        everything = res.stdout + res.stderr
+        for n in os.listdir(scripts_dir):
+            with open(os.path.join(scripts_dir, n), encoding='utf-8') as f: everything += f.read()
+        with open(sum_path, encoding='utf-8') as f: everything += f.read()
+        for secret in ('SECRET_PATHINFO_', token, 'example.invalid', '198.51.100.42'):
+            self.assertNotIn(secret, everything)
+        self.assertNotIn('user.php', res.stdout + res.stderr)
+
+    def test_page_tokens_pictures_totals_and_ticket_characters(self):
+        har_path = os.path.join(self.tmp, 'page.har')
+        sum_path = os.path.join(self.tmp, 'page.txt')
+        base = 'https://portal.example.invalid'
+        first, second = 'a1' * 20, 'b2' * 20
+        def page(token):
+            return ('<html><input type="hidden" id="ctoken" value="' + token + '"><input type="hidden" id="mode" value="single">'
+                    '<input type="hidden" id="x9" value="SECRET_ODD"><input type="hidden" id="uname" value="SECRET_USER">'
+                    '<img src="/captcha/1765000000.1234.jpg"><img src="/captcha/1765000000.1234.jpg"><img src="data:image/png;base64,SECRETPIC"></html>')
+        form = 'application/x-www-form-urlencoded'
+        har = {'log': {'entries': [
+            make_entry(f'{base}/index.php/login', mime='text/html', text=page(first)),
+            make_entry(f'{base}/index.php/login/auth', method='POST', started='2026-12-05T00:00:01.000Z', mime='text/html', text='{"type": "0"}',
+                       post_data={'mimeType': form, 'text': f'ctoken={first}'}),
+            make_entry(f'{base}/index.php/login', mime='text/html', text=page(second), started='2026-12-05T00:00:02.000Z'),
+            make_entry(f'{base}/index.php/om/list?ctoken={second}', mime='text/html', started='2026-12-05T00:00:03.000Z',
+                       text=json.dumps([[{'id': '7', 'astname': 'SECRET_ASSET'}, {'id': '8', 'astname': 'SECRET_ASSET2'}], 31])),
+            make_entry(f'{base}/index.php/om/sso', mime='text/html', started='2026-12-05T00:00:04.000Z',
+                       text=json.dumps({'url': 'sso://' + 'Ab9' * 100 + '/'})),
+        ]}}
+        with open(har_path, 'w', encoding='utf-8') as f: json.dump(har, f)
+        res = self.run_cli(har_path, sum_path)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with open(sum_path, encoding='utf-8') as f: summary = f.read()
+        # The same token has the same number wherever it goes; a new one gets the next.
+        self.assertEqual(summary.count('ctoken=文本(40)#1'), 2)
+        self.assertEqual(summary.count('ctoken=文本(40)#2'), 2)
+        self.assertIn('mode=single', summary)
+        self.assertIn('uname=文本(11)', summary)
+        self.assertIn('图片 /captcha/{文件}.jpg（2 处）, data:image/png（1 处）', summary)
+        self.assertIn('"总数 数字"', summary)
+        self.assertIn('启动票据的字符：sso 字母数字 /，约 300 字', summary)
+        for secret in (first, second, 'SECRET', '1765000000', '31]', 'Ab9', 'example.invalid'):
+            self.assertNotIn(secret, summary)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

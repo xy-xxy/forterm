@@ -48,7 +48,7 @@ public sealed class Alpha28Tests
         Assert.Equal("选择堡垒机厂商", accounts.EditKindHint);
         Assert.Equal("能打开 SSH、SFTP，Windows 机器的远程桌面和其他机器的 VNC。", BastionKind.Sangfor.Hint);
         Assert.Equal("能打开 SSH 和 SFTP。", BastionKind.Sangfor.TenantHint);
-        Assert.Equal([BastionKind.Sangfor, BastionKind.Yab], accounts.KindChoices);
+        Assert.Equal([BastionKind.Sangfor, BastionKind.Yab, BastionKind.Huawei], accounts.KindChoices);
         Fill(accounts);
         accounts.SaveCommand.Execute(null);
         await Pump(() => accounts.HasError);
@@ -187,7 +187,7 @@ public sealed class Alpha28Tests
         Assert.Equal(pin, changed.CertificatePin);
     }
 
-    /// <summary>Drawn: the form asks for the vendor first (nothing chosen, its placeholder, both vendors in the list),
+    /// <summary>Drawn: the form asks for the vendor first (nothing chosen, its placeholder, all three vendors in the list),
     /// shows the "租户" checkbox beside it only for Sangfor (unchecked by default), and reveals the tenant input only when checked.</summary>
     [AvaloniaFact]
     public async Task TheFormAsksForTheKind()
@@ -208,7 +208,7 @@ public sealed class Alpha28Tests
             Assert.True(kind.IsEffectivelyVisible);
             Assert.Null(kind.SelectedItem);
             Assert.Equal("请选择堡垒机类型", kind.PlaceholderText);
-            Assert.Equal(2, kind.ItemCount);
+            Assert.Equal(3, kind.ItemCount);
             Assert.False(useTenant.IsEffectivelyVisible);
             Assert.False(tenant.IsEffectivelyVisible);
             // The kind comes before the address.
@@ -254,6 +254,14 @@ public sealed class Alpha28Tests
             Assert.False(tenant.IsEffectivelyVisible);
             Assert.Contains(window.GetVisualDescendants().OfType<TextBlock>(), t => t.Text == BastionKind.Yab.Hint && t.IsEffectivelyVisible);
             window.CaptureRenderedFrame()!.Save(Path.Combine(Paths.Evidence, "account-kind-yab.png"));
+
+            kind.SelectedItem = BastionKind.Huawei;
+            Settle();
+            Assert.Same(BastionKind.Huawei, accounts.EditKind);
+            Assert.False(accounts.EditUseTenant);
+            Assert.False(useTenant.IsEffectivelyVisible);
+            Assert.False(tenant.IsEffectivelyVisible);
+            Assert.Contains(window.GetVisualDescendants().OfType<TextBlock>(), t => t.Text == BastionKind.Huawei.Hint && t.IsEffectivelyVisible);
             await Task.CompletedTask;
         }
         finally { window.Close(); }

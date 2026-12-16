@@ -343,6 +343,8 @@ namespace Renci.SshNet
             ct.ThrowIfCancellationRequested(); var attrs = new SftpFileAttributes(default, default, 0, 0, 0, 0, null); attrs.SetPermissions(octalDigits);
             return Task.Run(() => session.RequestSetStat(absolutePath, attrs), CancellationToken.None).WaitAsync(ct);
         }
+        // Forterm: when the server last answered anything on this channel (Environment.TickCount64; 0: never).
+        public long LastAnswer => _sftpSession?.LastAnswer ?? 0;
         public bool SupportsAtomicReplacement => _sftpSession?.SupportsExtension("posix-rename@openssh.com") == true;
 
         #endregion Constructors

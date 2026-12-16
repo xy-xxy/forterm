@@ -49,22 +49,35 @@ public sealed class BastionAssetRow : ObservableObject
         set
         {
             if (value == null || !Choices.Contains(value)) { Raise(); return; }
-            if (Set(ref choice, value)) Owner.Remember(Asset, value);
+            if (!Set(ref choice, value)) return;
+            RaiseAccess();
+            Owner.Remember(Asset, value);
         }
     }
     public FortAccount? Account => choice?.Account;
     public ICommand SshCommand { get; }
     public ICommand SftpCommand { get; }
-    public bool CanSsh => Asset.CanSsh;
-    public bool CanSftp => Asset.CanSftp;
-    public bool IsDesktop => Asset.CanDesktop;
-    public bool OffersVnc => Asset.CanVnc;
+    /// <summary>What can be opened: the machine's, or on a portal whose accounts are tied to protocols the chosen account's.</summary>
+    bool Offers(BastionAccess one, bool machine) => Account is { Access: { } own } ? own.HasFlag(one) : machine;
+    public bool CanSsh => Offers(BastionAccess.Ssh, Asset.CanSsh);
+    public bool CanSftp => Offers(BastionAccess.Sftp, Asset.CanSftp);
+    public bool IsDesktop => Offers(BastionAccess.Desktop, Asset.CanDesktop);
+    public bool OffersVnc => Offers(BastionAccess.Vnc, Asset.CanVnc);
     public bool IsTerminal => CanSsh || CanSftp;
+    /// <summary>The chosen account is for protocols Studio does not open (a database, Telnet).</summary>
+    public bool IsUnsupported => Account?.Access == BastionAccess.None;
     public ICommand DesktopCommand { get; }
     public ICommand VncCommand { get; }
     static readonly ICommand NoneCommand = new RelayCommand(() => { }, () => false);
+    /// <summary>An account that opens everything: the terminal goes first, except on Windows.</summary>
+    bool TerminalFirst => Account?.Access != null && CanSsh && !TypeName.Contains("windows", StringComparison.OrdinalIgnoreCase);
     /// <summary>What a double click opens: remote desktop, else SSH, else SFTP, else VNC; disabled when the row offers nothing.</summary>
-    public ICommand OpenCommand => IsDesktop ? DesktopCommand : CanSsh ? SshCommand : CanSftp ? SftpCommand : OffersVnc ? VncCommand : NoneCommand;
+    public ICommand OpenCommand => IsDesktop && !TerminalFirst ? DesktopCommand : CanSsh ? SshCommand : CanSftp ? SftpCommand : OffersVnc ? VncCommand : NoneCommand;
+
+    void RaiseAccess()
+    {
+        foreach (string name in new[] { nameof(Account), nameof(CanSsh), nameof(CanSftp), nameof(IsDesktop), nameof(OffersVnc), nameof(IsTerminal), nameof(IsUnsupported), nameof(OpenCommand) }) Raise(name);
+    }
 
     /// <summary>The kept logins changed: the list follows, the choice stays where it still exists.</summary>
     internal void Refresh()
@@ -72,7 +85,8 @@ public sealed class BastionAssetRow : ObservableObject
         string? key = choice?.Key;
         Choices = Owner.ChoicesFor(Asset);
         choice = Choices.FirstOrDefault(c => c.Key == key) ?? Owner.Preferred(Asset, Choices);
-        Raise(nameof(Choices)); Raise(nameof(Choice)); Raise(nameof(Account));
+        Raise(nameof(Choices)); Raise(nameof(Choice));
+        RaiseAccess();
     }
 }
 
@@ -134,7 +148,7 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
         bool vendor = changed.Vendor != account.Vendor;
         account = changed;
         Raise(nameof(Title)); Raise(nameof(AccountName));
-        if (vendor) { Raise(nameof(DesktopTrial)); Raise(nameof(DesktopTip)); Raise(nameof(VncTip)); }
+        if (vendor) foreach (string name in new[] { nameof(DesktopTrial), nameof(DesktopTip), nameof(VncTip), nameof(SshTip), nameof(SftpTip), nameof(ActionsWidth) }) Raise(name);
         if (!logins) return;
         Logins.Reload();
         foreach (var row in Assets) row.Refresh();
@@ -153,18 +167,24 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
     internal IReadOnlyList<BastionChoice> ChoicesFor(FortAsset asset)
     {
         var list = new List<BastionChoice>();
-        foreach (var a in asset.Accounts.Where(a => !a.AsksForCredentials)) list.Add(new("account:" + a.Name, a.Name, a, null));
-        if (asset.Accounts.FirstOrDefault(a => a.AsksForCredentials) is { } user)
+        foreach (var a in asset.Accounts.Where(a => !a.AsksForCredentials)) list.Add(new("account:" + a.ChoiceKey, a.ChoiceLabel, a, null));
+        var user = asset.Accounts.FirstOrDefault(a => a.AsksForCredentials);
+        foreach (var login in account.Logins)
         {
-            foreach (var login in account.Logins) list.Add(new("login:" + login.Id, login.Label, user, login));
-            list.Add(new("ask", user.Name + "（每次输入）", user, null));
+            var presets = asset.Accounts.Where(a => !a.AsksForCredentials && a.TakesLogin && PresetMatches(a, login.User)).ToList();
+            if ((user ?? presets.FirstOrDefault()) is not { } with) continue;
+            string key = "login:" + login.Id;
+            list.Add(new(key, login.Label, with, login));
+            // Accounts tied to protocols: the same login for an account of its name that opens what this one does not.
+            var opens = with.Access;
+            foreach (var preset in presets)
+                if (opens is { } have && preset.Access is { } own && (own & ~have) != 0)
+                {
+                    list.Add(new(key + ":" + preset.ChoiceKey, $"{login.Label} → {preset.ChoiceLabel}", preset, login));
+                    opens = have | own;
+                }
         }
-        else
-        {
-            foreach (var login in account.Logins)
-                if (asset.Accounts.FirstOrDefault(a => !a.AsksForCredentials && PresetMatches(a, login.User)) is { } matchedPreset)
-                    list.Add(new("login:" + login.Id, login.Label, matchedPreset, login));
-        }
+        if (user != null) list.Add(new("ask", user.ChoiceLabel + "（每次输入）", user, null));
         return list;
     }
 
@@ -219,11 +239,17 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
     /// <summary>On macOS remote desktops of the fort portal go to Windows App, a trial (alpha.29): said on the row, and
     /// explained once before the first one (<see cref="trialAgreed"/>, while the program runs).</summary>
     public bool DesktopTrial => account.Vendor == BastionVendor.Fort && ui.DesktopByWindowsApp;
+    /// <summary>SSH and SFTP go to the vendor's local client as well (<see cref="OpenInClientAsync"/>).</summary>
+    bool SessionsByClient => BastionVendor.SessionsByClient(account.Vendor);
     string ClientLabel => BastionVendor.ClientName(account.Vendor) is { Length: > 0 } name ? $"堡垒机的客户端（{name}）" : "堡垒机的客户端";
     public string DesktopTip => DesktopTrial
         ? "试验：让 Windows App 直接连接堡垒机的远程桌面，用一次性会话号当用户名（双击这一行也可以）"
-        : $"交给{ClientLabel}打开远程桌面（双击这一行也可以）";
+        : $"交给{ClientLabel}打开远程桌面{(SessionsByClient ? "" : "（双击这一行也可以）")}";
     public string VncTip => $"交给{ClientLabel}打开这台机器的 VNC";
+    public string SshTip => SessionsByClient ? $"交给{ClientLabel}打开 SSH；它启动的 Xshell 由 Forterm 接管时，会话在这里打开" : "在 Forterm 里打开终端（双击这一行也可以）";
+    public string SftpTip => SessionsByClient ? $"交给{ClientLabel}打开 SFTP；它启动的 Xftp 由 Forterm 接管时，会话在这里打开" : "在 Forterm 里打开文件会话";
+    /// <summary>The width of the buttons of a row: an account of such a portal can have all four.</summary>
+    public double ActionsWidth => SessionsByClient ? 268 : 200;
     bool trialAgreed;
     internal const string TrialTitle = "Mac 上的远程桌面（试验）";
     internal const string TrialText = "堡垒机没有 Mac 版的远程桌面客户端。这是一个试验：Studio 照常向堡垒机要一个一次性会话号，然后让 Windows App 直接连接堡垒机的远程桌面端口，用会话号当用户名。这是照堡垒机 SSH 的做法猜的，不一定连得上。\n\n"
@@ -295,6 +321,7 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
                 StillOpen();
                 portal?.Dispose();
                 portal = connect(account, uri, pin);
+                portal.Questions = new PortalQuestions(this);
                 try { await portal.LoginAsync(BastionKind.EffectiveTenant(account), account.Username, password, Code, lifetime.Token); break; }
                 catch (FortCertificateException e) when (attempt == 0)
                 {
@@ -337,6 +364,24 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
         return true;
     }
 
+    /// <summary>What a portal asks while it is used. A picture captcha is always shown to the user, who reads it.</summary>
+    sealed class PortalQuestions(BastionAssetsViewModel owner) : IBastionQuestions
+    {
+        public async Task<string?> CaptchaAsync(byte[] picture, string? notice, Func<CancellationToken, Task<byte[]>> another, CancellationToken ct)
+        {
+            string? typed = await owner.ui.AskCaptchaAsync(new CaptchaQuestion($"登录堡垒机 {owner.account.Name}（{owner.account.Username}）", picture, notice, another), ct);
+            owner.StillOpen();
+            return typed;
+        }
+
+        public async Task<string?> TextAsync(string instruction, string label, CancellationToken ct)
+        {
+            var asked = await owner.ui.AskCredentialsAsync(new CredentialChallenge(1, false, false, instruction, [new CredentialQuestion(label, true)]), ct);
+            owner.StillOpen();
+            return asked is [var typed] ? typed : null;
+        }
+    }
+
     async Task ShowAsync(int which)
     {
         if (IsBusy) return;
@@ -363,6 +408,7 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
     /// where the portal wants them, are asked here and not kept. One at a time: a second click while one opens is ignored.</summary>
     internal async Task OpenAsync(BastionAssetRow row, bool files)
     {
+        if (SessionsByClient) { await OpenInClientAsync(row, files ? BastionAccess.Sftp : BastionAccess.Ssh); return; }
         if (IsBusy) return;
         if (portal == null || !IsLoggedIn) { Status = "请先登录"; return; }
         var asset = row.Asset;
@@ -387,18 +433,23 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
     /// address; the client starts its remote desktop program, for VNC too). Studio shows no desktop itself. Whether that
     /// client is on this computer is asked first, before anything is sent. On macOS (<see cref="DesktopTrial"/>, alpha.29)
     /// a remote desktop goes to Windows App instead, as a trial explained once before anything is sent; VNC does not.</summary>
-    internal async Task OpenDesktopAsync(BastionAssetRow row, bool vnc = false)
+    internal Task OpenDesktopAsync(BastionAssetRow row, bool vnc = false) => OpenInClientAsync(row, vnc ? BastionAccess.Vnc : BastionAccess.Desktop);
+
+    /// <summary>The same for SSH and SFTP of a vendor whose page hands them to its client too
+    /// (<see cref="BastionVendor.SessionsByClient"/>): that client starts Xshell or Xftp, which can be Forterm's own.</summary>
+    async Task OpenInClientAsync(BastionAssetRow row, BastionAccess access)
     {
+        bool vnc = access == BastionAccess.Vnc, session = access is BastionAccess.Ssh or BastionAccess.Sftp;
         if (IsBusy) return;
         if (portal == null || !IsLoggedIn) { Status = "请先登录"; return; }
         var asset = row.Asset;
         var choice = row.Choice;
         if (choice == null) { Status = $"{asset.Name} 没有可用的账号"; return; }
-        if (ui.DesktopClientMissing(vnc, account.Vendor) is { } missing) { Status = missing; return; }
-        bool trial = !vnc && DesktopTrial;
+        if ((session ? ui.SessionClientMissing(access == BastionAccess.Sftp, account.Vendor) : ui.DesktopClientMissing(vnc, account.Vendor)) is { } missing) { Status = missing; return; }
+        bool trial = access == BastionAccess.Desktop && DesktopTrial;
         IsBusy = true;
         // Spaced as a Latin word is.
-        string what = vnc ? " VNC " : "远程桌面";
+        string what = access switch { BastionAccess.Ssh => " SSH ", BastionAccess.Sftp => " SFTP ", BastionAccess.Vnc => " VNC ", _ => "远程桌面" };
         try
         {
             // Explained before the first one, and nothing is asked of the portal unless the user goes on.
@@ -413,8 +464,8 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
             Status = $"正在打开 {asset.Name} 的{what.TrimEnd()}…";
             int locks = AppLock.Locks;
             Func<FortAccount, bool, CancellationToken, Task<FortCredentials?>> ask = (a, f, ct) => AskTargetAsync(asset, choice, a, f, ct, vnc);
-            var desktop = vnc
-                ? await portal.OpenVncAsync(asset, choice.Account, ui.ScreenSize(), ask, lifetime.Token)
+            var desktop = session ? await portal.OpenByClientAsync(asset, choice.Account, access == BastionAccess.Sftp, ask, lifetime.Token)
+                : vnc ? await portal.OpenVncAsync(asset, choice.Account, ui.ScreenSize(), ask, lifetime.Token)
                 : await portal.OpenDesktopAsync(asset, choice.Account, ui.ScreenSize(), ask, lifetime.Token);
             StillOpen();
             // Locked meanwhile: nothing is started behind the lock screen (the sid is used once; open it again).
@@ -426,7 +477,8 @@ public sealed class BastionAssetsViewModel : ObservableObject, IDisposable
                 return;
             }
             string? failed = await ui.StartDesktopClientAsync(desktop.ClientAddress, account.Vendor);
-            if (!disposed) Status = failed == null ? $"已交给堡垒机客户端打开 {asset.Name} 的{what.TrimEnd()}" : "没能启动堡垒机客户端：" + failed;
+            if (!disposed) Status = failed != null ? "没能启动堡垒机客户端：" + failed
+                : $"已交给堡垒机客户端打开 {asset.Name} 的{what.TrimEnd()}" + (session ? $"（它启动的 {(access == BastionAccess.Sftp ? "Xftp" : "Xshell")} 由 Forterm 接管时，会话在这里打开）" : "");
         }
         finally { IsBusy = false; }
     }

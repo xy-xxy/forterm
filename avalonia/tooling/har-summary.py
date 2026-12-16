@@ -8,8 +8,8 @@ Local only: reads one file, writes summary (and optional static .js copies outsi
 
   har-summary.py RECORDING.har SUMMARY.txt [--scripts DIR]
 """
-import argparse, base64, json, os, re, sys, urllib.parse
-from collections import Counter
+import argparse, base64, html, json, os, re, sys, urllib.parse
+from collections import Counter, defaultdict
 from datetime import datetime
 
 REPO_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), '..', '..'))
@@ -23,7 +23,10 @@ LONG = re.compile(r'[A-Za-z0-9+/=_-]{16,}')
 BROWSER = {'accept', 'accept-encoding', 'accept-language', 'cache-control', 'connection', 'content-length', 'content-type', 'cookie', 'dnt', 'host',
            'if-modified-since', 'if-none-match', 'origin', 'pragma', 'priority', 'referer', 'upgrade-insecure-requests', 'user-agent', 'upgrade',
            'origin-agent-cluster', 'range', 'te', 'purpose'}
-STATIC = re.compile(r'\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|woff2?|ttf|eot|map|webp)(?:$|\?)', re.I)
+STATIC = re.compile(r'\.(?:js|mjs|jgz|css|png|jpe?g|gif|svg|ico|woff2?|ttf|eot|map|webp)(?:$|\?)', re.I)
+# A server-side entry file as one path segment (index.php, login.jsp): the name of a script, not of a host. One name and
+# one of these suffixes only, so that a real host name (portal.example.invalid, corp.lan, a.corp.php) is still taken out.
+ENTRY_FILE = re.compile(r'[A-Za-z0-9_-]{1,32}\.(?:php|jsp|aspx|jgz)')
 
 hosts = {}
 def host_name(netloc):
@@ -72,18 +75,28 @@ def segment(seg):
     s = urllib.parse.unquote(seg)
     if re.fullmatch(r'\d+', s): return '{数字}'
     if re.fullmatch(r'[0-9a-fA-F-]{32,36}', s): return '{标识}'
+    if ENTRY_FILE.fullmatch(s) and not re.search(r'\d{6,}', s): return s
+    if (m := re.fullmatch(r'.{1,200}\.(png|jpe?g|gif|webp|svg)', s, re.I)) and (s.count('.') > 1 or re.search(r'\d{6,}', s)): return '{文件}.' + m.group(1).lower()
     if IPV4.search(s) or HOSTISH.fullmatch(s): return '{地址}'
     if LONG.fullmatch(s) and re.search(r'\d', s): return '{令牌}'
     if len(s) > 40: return '{文本}'
     return s
 
+ticket_kinds = defaultdict(set)
+def ticket_kind(ticket):
+    """Which characters a launch ticket is made of and how long it is (what a program that checks one must let through)."""
+    rest = re.sub(r'[A-Za-z0-9]', '', ticket)
+    other = ''.join(sorted(set(re.sub(r'[+/=_%.:?&-]', '', rest))))
+    return '字母数字' + ''.join(' ' + c for c in sorted(set(re.sub(r'[^+/=_%.:?&-]', '', rest)))) + (' 和其他字符' if other else '') + f'，约 {max(1, round(len(ticket) / 50)) * 50} 字'
+
 def url_shape(url, strict_query=False):
     try: u = urllib.parse.urlsplit(url)
     except ValueError: return '无法解析'
-    qval = (lambda _k, v: kind(v, strict_query=True)) if strict_query else text_value
+    qval = (lambda _k, v: kind(v, strict_query=True)) if strict_query else param_value
     if u.scheme not in ('http', 'https', 'ws', 'wss'):
         scheme_low = u.scheme.lower()
-        if scheme_low.startswith(('isomp', 'ssodb')):
+        if scheme_low.startswith(('isomp', 'sso')):
+            ticket_kinds[scheme_low].add(ticket_kind(url.split('://', 1)[-1]))
             return f'{scheme_low}://‹票据›'
         # A launch address such as ssh://ticket:password@host:port: only its form.
         user = '‹票据›:‹密码›@' if u.password is not None else ('‹用户›@' if u.username else '')
@@ -112,11 +125,19 @@ def shape(data, key='', depth=0, is_response=False):
         return out
     if isinstance(data, list):
         if not data: return []
+        # A page of rows and its total ([[…], 42]): the kind of both.
+        if len(data) == 2 and isinstance(data[0], list) and not isinstance(data[1], (list, dict)):
+            return [shape(data[0], key, depth + 1, is_response=False), '总数 ' + kind(data[1])]
         limit = 5 if str(key or '').split('.')[-1] == 'rows' else 1
         return [shape(x, key, depth + 1, is_response=False) for x in data[:limit]] + ([f'…共 {len(data)} 项'] if len(data) > limit else [])
     return text_value(key, data)
 
-LAUNCH_SCHEME = re.compile(r'\b(?:xshell|xftp|ssh|sftp|ftp|rdp|vnc|telnet|isomp|ssodb)[a-z]*://[^\s"\'<>]+', re.I)
+# The anti-forgery token of a page, under the names portals give it: numbered (#1, #2, …) wherever it goes.
+PAGE_TOKEN = re.compile(r'^(?:c|csrf|xsrf|form|page)?_?-?token$', re.I)
+def param_value(key, value):
+    return text_value(key, value) + (token_number(value) if PAGE_TOKEN.match(key) and key.lower() != 'token' and len(value) >= 16 else '')
+
+LAUNCH_SCHEME = re.compile(r'\b(?:xshell|xftp|ssh|sftp|ftp|rdp|vnc|telnet|isomp|ssodb|sso)[a-z]*://[^\s"\'<>]+', re.I)
 
 def body_shape(text, mime, is_response=False):
     if text is None or text == '': return None
@@ -125,14 +146,51 @@ def body_shape(text, mime, is_response=False):
         try: return json.dumps(shape(json.loads(text), is_response=is_response), ensure_ascii=False)
         except ValueError: pass
     if 'x-www-form-urlencoded' in mime:
-        return '表单 ' + ', '.join(f'{field(k)}={text_value(k, v)}' for k, v in urllib.parse.parse_qsl(text, keep_blank_values=True))
+        return '表单 ' + ', '.join(f'{field(k)}={param_value(k, v)}' for k, v in urllib.parse.parse_qsl(text, keep_blank_values=True))
     if 'html' in mime:
         forms = re.findall(r'<form[^>]*action=["\']([^"\']*)', text, re.I)
         inputs = re.findall(r'<input[^>]*name=["\']([^"\']+)', text, re.I)
         launch = sorted({m.split(':', 1)[0].lower() for m in LAUNCH_SCHEME.findall(text)})
-        return f'HTML {len(text)} 字' + (f'；表单 {len(forms)} 个，输入项 {", ".join(sorted(set(inputs))[:30])}' if forms or inputs else '') + (f'；含启动地址 {", ".join(launch)}' if launch else '')
+        return (f'HTML {len(text)} 字' + (f'；表单 {len(forms)} 个，输入项 {", ".join(sorted(set(inputs))[:30])}' if forms or inputs else '')
+            + hidden_shape(text) + picture_shape(text) + (f'；含启动地址 {", ".join(launch)}' if launch else ''))
     found = sorted({m.split(':', 1)[0].lower() for m in LAUNCH_SCHEME.findall(text)})
     return f'{mime or "未知类型"} {len(text)} 字' + (f'；含启动地址 {", ".join(found)}' if found else '')
+
+PLAIN_NAME = re.compile(r'[A-Za-z][A-Za-z_-]{0,39}')
+seen_tokens = {}
+def token_number(value):
+    """Which of the tokens seen so far this is (#1, #2, …): says whether one stays or changes, never what it is."""
+    return f'#{seen_tokens.setdefault(value, len(seen_tokens) + 1)}'
+
+def attribute(tag, name):
+    m = re.search(r'(?:^|\s)' + name + r'\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', tag, re.I)
+    return None if m is None else html.unescape(m.group(1) if m.group(1) is not None else m.group(2))
+
+def hidden_shape(text):
+    """The hidden inputs of a page (where a portal keeps its anti-forgery token): names and kinds."""
+    out = []
+    for tag in re.findall(r'<input\b([^<>]{0,2000})>', text, re.I)[:200]:
+        if (attribute(tag, 'type') or '').lower() != 'hidden': continue
+        name = attribute(tag, 'id') or attribute(tag, 'name') or ''
+        if not PLAIN_NAME.fullmatch(name): continue
+        value = attribute(tag, 'value') or ''
+        out.append(f'{field(name)}={param_value(name, value)}')
+    return f'；隐藏项 {", ".join(out[:30])}' if out else ''
+
+def picture_shape(text):
+    """Where the first pictures of a page come from: the path's form, or only the type of one that is in the page."""
+    out, seen = [], Counter(attribute(tag, 'src') for tag in re.findall(r'<img\b([^<>]{0,4000})', text, re.I))
+    for src, times in list(seen.items())[:5]:
+        if not src: continue
+        if src.lower().startswith('data:'): out.append(f'data:{re.match(r"data:(image/[a-z+]{1,10})?", src, re.I).group(1) or "…"}（{times} 处）'); continue
+        shape_of = url_shape(urllib.parse.urljoin('https://page.invalid/', src)).replace(host_label('page.invalid'), '')
+        out.append(f'{shape_of}（{times} 处）')
+    return f'；图片 {", ".join(out)}' if out else ''
+
+def host_label(netloc):
+    """The label given to the made-up base of relative addresses, which is not a host of the recording."""
+    label = hosts.pop(netloc, None)
+    return f'https://{label}' if label else '\0'
 
 def cookie_name(name):
     """Some portals put user or session numbers into the names of their cookies."""
@@ -149,7 +207,7 @@ def response_text(content):
 
 def scrub(text):
     text = IPV4.sub('‹地址›', text)
-    text = re.sub(r'(⟦[^⟧]*⟧)|' + HOSTISH.pattern, lambda m: m.group(1) or (m.group(0) if m.group(0).lower().endswith(('.js', '.css', '.html')) else '‹主机名›'), text)
+    text = re.sub(r'(⟦[^⟧]*⟧)|' + HOSTISH.pattern, lambda m: m.group(1) or (m.group(0) if m.group(0).lower().endswith(('.js', '.css', '.html')) or ENTRY_FILE.fullmatch(m.group(0)) else '‹主机名›'), text)
     return text.replace('⟦', '').replace('⟧', '')
 
 def fail(msg, code=1):
@@ -234,11 +292,25 @@ def script_candidate(req, res):
     if status != 200 or isinstance(status, bool): return None
     try: u = urllib.parse.urlsplit(req.get('url', ''))
     except ValueError: return None
-    if not u.path.lower().endswith('.js'): return None
+    path = u.path.lower()
     content = res.get('content') or {}
     if not isinstance(content, dict): return None
     mime = str(content.get('mimeType') or '').lower()
     if 'html' in mime or 'json' in mime: return None
+    # Beside *.js: what a portal serves as JavaScript from a /js/ directory under other names (no suffix, .jgz, .mjs).
+    # A server-side file (…/js/user.php, or any path with a server script + PATH_INFO such as …/user.php/a.js) may make
+    # its answer for the session: only one at the end of a /js/ path named as a script (login.js.php, without PATH_INFO)
+    # is taken, and what could be the session's in it is masked.
+    served = False
+    if SERVER_FILE.search(path):
+        if mime.split(';', 1)[0].strip() not in JS_MIME or '/js/' not in path: return None
+        if len(SERVER_FILE.findall(path)) != 1 or not SERVER_JS_FILE.search(path): return None
+        served, named = True, False
+    elif not path.endswith('.js'):
+        if mime.split(';', 1)[0].strip() not in JS_MIME: return None
+        if not (path.endswith(('.mjs', '.jgz')) or '/js/' in path): return None
+        named = False
+    else: named = True
     text = response_text(content)
     if not text: return None
     trimmed = text.lstrip('\ufeff \t\r\n\f\v')
@@ -251,7 +323,40 @@ def script_candidate(req, res):
             pass
         except RecursionError:
             return None
-    return text
+    if not named and only_data(trimmed): return None
+    return masked_script(text) if served else text
+
+SERVER_FILE = re.compile(r'\.(?:php|jsp|aspx|do|action)(?:/|$)', re.I)
+SERVER_JS_FILE = re.compile(r'\.js\.(?:php|jsp|aspx|do|action)$', re.I)
+SCRIPT_TOKEN = re.compile(r'(["\'])(?=[^"\']*\d)[A-Za-z0-9+/=_-]{24,}\1')
+SCRIPT_HOST = re.compile(r'(://)(?![\'"+])[^\s\'"/<>]+')
+
+def masked_script(text):
+    """A script that a server-side file wrote: quoted tokens, addresses and the hosts of its URLs do not leave."""
+    text = SCRIPT_TOKEN.sub(lambda m: f'{m.group(1)}‹令牌({len(m.group(0)) - 2})›{m.group(1)}', text)
+    return IPV4.sub('‹地址›', SCRIPT_HOST.sub(r'\1‹主机名›', text))
+
+def left_script(req, res):
+    """The kind of name of a JavaScript answer that was not taken: its last suffixes only, never the name."""
+    content = res.get('content')
+    if res.get('status') != 200 or not isinstance(content, dict) or str(content.get('mimeType') or '').split(';', 1)[0].strip().lower() not in JS_MIME: return None
+    try: last = urllib.parse.urlsplit(req['url']).path.split('/')[-1]
+    except ValueError: return None
+    parts = [x if re.fullmatch(r'js|mjs|jgz|gz|min|php|jsp|aspx|do|action|css|html?', x, re.I) else '*' for x in last.split('.')[1:]]
+    return '.' + '.'.join(parts).lower() if parts else '无后缀'
+
+JS_MIME = {'application/javascript', 'text/javascript', 'application/x-javascript'}
+DATA_CALL = re.compile(r'(?:/\*\*/\s*)?(?:[\w$.\[\]"\']{1,120}\s*\(|(?:(?:var|let|const|window\.)\s*)?[\w$.]{1,120}\s*=)\s*')
+
+def only_data(text):
+    """An answer dressed as a script (JSONP, "var user = {…};"): somebody's data, not the portal's code."""
+    m = DATA_CALL.match(text)
+    if not m: return False
+    rest = text[m.end():]
+    try: _, end = json.JSONDecoder().raw_decode(rest)
+    except ValueError: return False
+    except RecursionError: return True
+    return re.fullmatch(r'[\s);]*', rest[end:]) is not None
 
 STATIC_JS_SUFFIX = re.compile(r'((?:[._-](?:min|bundle|chunk))+)$', re.I)
 STEM_HOSTISH = re.compile(r'(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,63}')
@@ -260,7 +365,7 @@ def safe_script_name(url):
     u = urllib.parse.urlsplit(url)
     raw = re.split(r'[/\\]', urllib.parse.unquote(u.path))[-1]
     raw = IPV4.sub('addr', raw)
-    stem = raw[:-3] if raw.lower().endswith('.js') else raw
+    stem = re.sub(r'\.(?:js|mjs|jgz)$', '', raw, flags=re.I)
     m = STATIC_JS_SUFFIX.search(stem)
     core, suffix = (stem[:m.start()], m.group(1)) if m else (stem, '')
     if HOSTISH.search(core) or STEM_HOSTISH.search(core):
@@ -274,18 +379,21 @@ def safe_script_name(url):
 def main(source, target, scripts_dir=None):
     real_dir = check_scripts_dir(scripts_dir) if scripts_dir is not None else None
     hosts.clear()
+    seen_tokens.clear()
+    ticket_kinds.clear()
     har = load_har(source)
     entries = sorted(har['log']['entries'], key=lambda e: e.get('startedDateTime', '') if isinstance(e.get('startedDateTime'), str) else '')
     start = entries[0].get('startedDateTime', '') if entries and isinstance(entries[0].get('startedDateTime'), str) else ''
     def at(e):
         try: return int((datetime.fromisoformat(e['startedDateTime'].replace('Z', '+00:00')) - datetime.fromisoformat(start.replace('Z', '+00:00'))).total_seconds() * 1000)
         except Exception: return 0
-    out, skipped, scripts = [], Counter(), []
+    out, skipped, scripts, left = [], Counter(), [], Counter()
     try:
         for e in entries:
             req, res = e['request'], e['response']
             if real_dir is not None and (script_text := script_candidate(req, res)) is not None:
                 scripts.append((req['url'], safe_script_name(req['url']), script_text))
+            elif real_dir is not None and (suffix := left_script(req, res)) is not None: left[suffix] += 1
             if STATIC.search(req['url']) and res.get('status') in (200, 304): skipped[host_name(urllib.parse.urlsplit(req['url']).netloc)] += 1; continue
             lines = [f'{at(e):>8} ms  {req["method"]} {url_shape(req["url"])}  →  {res.get("status")}']
             # Names only: every header the browser does not add by itself (a portal's own, such as rd1/rd2 or a token).
@@ -313,6 +421,7 @@ def main(source, target, scripts_dir=None):
     # Last guard: nothing that looks like an address or a long token leaves.
     text = scrub('\n'.join(out))
     summary = f'请求 {len(out)} 个（另有静态文件 {sum(skipped.values())} 个，没有列出）\n' + text + '\n'
+    if ticket_kinds: summary += '启动票据的字符：' + '；'.join(f'{k} {"、".join(sorted(v))}' for k, v in sorted(ticket_kinds.items())) + '\n'
     try:
         with open(target, 'w', encoding='utf-8', errors='replace') as f: f.write(summary)
         if real_dir is not None:
@@ -338,6 +447,7 @@ def main(source, target, scripts_dir=None):
     print(f'已写入 {target}：{len(out)} 个请求')
     if real_dir is not None:
         print(f'已提取 {len(scripts)} 个静态脚本至 {real_dir}')
+        if left: print('没有提取的脚本（按后缀）：' + '，'.join(f'{k} {n} 个' for k, n in sorted(left.items())))
 
 class CliParser(argparse.ArgumentParser):
     def error(self, _message):

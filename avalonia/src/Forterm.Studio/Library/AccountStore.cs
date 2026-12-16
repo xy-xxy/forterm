@@ -35,7 +35,7 @@ public sealed record BastionAccount
 
 /// <summary>The bastion vendor an account logs into, chosen when it is added or edited. Sangfor's fort portal speaks two
 /// versions depending on whether a tenant is set (<see cref="BastionAccount.TenantName"/>), while other vendors (such as
-/// <see cref="Yab"/>) do not ask for a tenant; nothing new is stored and older accounts and backups stay as they are.</summary>
+/// <see cref="Yab"/> and <see cref="Huawei"/>) do not ask for a tenant; nothing new is stored and older accounts and backups stay as they are.</summary>
 public sealed record BastionKind(bool SupportsTenant, string Label, string Hint, string Vendor = Services.Bastion.BastionVendor.Fort, string? TenantHint = null)
 {
     public static readonly BastionKind Sangfor = new(
@@ -49,6 +49,11 @@ public sealed record BastionKind(bool SupportsTenant, string Label, string Hint,
         "云安宝（云匣子）",
         "支持列出和搜索资产，远程桌面（RDP）交给单点登录工具（ssotool，Windows；请先在网页「Web运维配置」将 RDP 设为 MSTSC）。",
         Services.Bastion.BastionVendor.Yab);
+    public static readonly BastionKind Huawei = new(
+        false,
+        "华为堡垒机",
+        "每次登录都要手动输入图形验证码；SSH、SFTP、远程桌面和 VNC 交给华为的单点登录客户端打开（Windows）。",
+        Services.Bastion.BastionVendor.Huawei);
     public static BastionKind[] All => Services.Bastion.BastionVendor.Kinds;
     public static BastionKind Of(BastionAccount account) => Services.Bastion.BastionVendor.FindKind(account) ?? Sangfor;
     public static string EffectiveTenant(BastionAccount account) => Of(account).SupportsTenant ? account.TenantName.Trim() : "";

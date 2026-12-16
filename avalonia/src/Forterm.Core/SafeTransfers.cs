@@ -13,7 +13,7 @@ public sealed record TransferPolicy(TimeSpan MetadataTimeout, TimeSpan IdleTimeo
     public static TransferPolicy Default { get; } = new(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(30));
     public static TransferPolicy StudioDefault { get; } = new(TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30), TimeSpan.FromHours(2))
     {
-        WritePipelineDepth = 32,
+        WritePipelineDepth = 128,
         MetadataOnlyVerification = true,
     };
 }
@@ -30,6 +30,10 @@ public sealed record DownloadPlan(RemoteDirectoryBinding Directory, RemoteFileVe
 public sealed partial class SafeTransfers(TransferPolicy? policy = null)
 {
     readonly TransferPolicy options = policy ?? TransferPolicy.Default;
+    /// <summary>How much of one file is under way at most, however large the pieces are.</summary>
+    internal const int MaxInFlightBytes = 4 * 1024 * 1024;
+    /// <summary>Longer than a stopped sender may take for the rest of a piece it has begun (SSH.NET's Channel: 1 s).</summary>
+    static readonly TimeSpan SenderGrace = TimeSpan.FromMilliseconds(2500);
     static void Available(RemoteDirectoryBinding d) { if (d.Source.SourceId != d.SourceId || !d.Source.IsAvailable) throw new OperationCanceledException("原文件来源已关闭，不改投其他来源"); d.Source.Closed.ThrowIfCancellationRequested(); }
     async Task<T> Metadata<T>(Func<CancellationToken, Task<T>> action, CancellationToken ct)
     {
@@ -128,6 +132,8 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
         }
     }
 
+    static readonly TimeSpan LongestDrain = TimeSpan.FromSeconds(60);
+
     static async Task CloseStreamOnCleanupAsync(SftpFileStream stream, SftpLease source, TimeSpan timeout)
     {
         if (!source.IsAvailable)
@@ -135,11 +141,23 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
             stream.AbandonLocal();
             return;
         }
-        using var cleanupClose = CancellationTokenSource.CreateLinkedTokenSource(source.Closed);
-        cleanupClose.CancelAfter(TimeSpan.FromMilliseconds(Math.Clamp(timeout.TotalMilliseconds, 100, 3000)));
+        // The server comes to the close after everything that was sent before it: up to MaxInFlightBytes, which takes a slow
+        // line longer than this. While it goes on answering, the channel is healthy and is waited for.
+        var quiet = TimeSpan.FromMilliseconds(Math.Clamp(timeout.TotalMilliseconds, 100, 3000));
+        long began = Stopwatch.GetTimestamp();
         try
         {
-            await stream.CloseAsync(cleanupClose.Token).ConfigureAwait(false);
+            for (bool closed = false; !closed;)
+            {
+                using var cleanupClose = CancellationTokenSource.CreateLinkedTokenSource(source.Closed);
+                cleanupClose.CancelAfter(quiet);
+                try
+                {
+                    await stream.CloseAsync(cleanupClose.Token).ConfigureAwait(false);
+                    closed = true;
+                }
+                catch (OperationCanceledException) when (!source.Closed.IsCancellationRequested && source.AnsweredWithin(quiet) && Stopwatch.GetElapsedTime(began) < LongestDrain) { }
+            }
         }
         catch
         {
@@ -212,6 +230,7 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
                     try { s.Dispose(); } catch { }
                     throw new TimeoutException("远程文件校验读取超时，已停止当前任务");
                 }
+                s.TouchActivity();
                 if (n == 0) break;
                 if (count > maxBytes - n) throw new IOException("远程文件超过读取边界");
                 count += n;
@@ -227,18 +246,21 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
     }
     static async Task<string> HashLocal(string path, CancellationToken ct) { await using var s = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 32768, true); return await Hash(s, ct); }
     static async Task<string> Hash(Stream stream, CancellationToken ct) => Convert.ToHexString(await SHA256.HashDataAsync(stream, ct));
-    async Task<(long Bytes, string Hash)> Copy(Stream input, Stream output, long length, IProgress<TransferProgress> progress, CancellationToken ct)
+    async Task<(long Bytes, string Hash)> Copy(Stream input, Stream output, SftpLease source, long length, IProgress<TransferProgress> progress, CancellationToken ct)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256); byte[] buffer = new byte[32768]; long bytes = 0;
         while (true)
         {
             using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct); idle.CancelAfter(options.IdleTimeout); int n;
             try { n = await input.ReadAsync(buffer, idle.Token); if (n == 0) break; if (bytes > length - n) throw new IOException("内容在传输时超过预先核对的长度"); await output.WriteAsync(buffer.AsMemory(0, n), idle.Token); } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException("传输长时间无进展，已停止当前任务"); }
-            hash.AppendData(buffer, 0, n); bytes += n; progress.Report(new(bytes, length, "传输中"));
+            source.TouchActivity(); hash.AppendData(buffer, 0, n); bytes += n; progress.Report(new(bytes, length, "传输中"));
         }
         await output.FlushAsync(ct); if (bytes != length) throw new IOException("内容长度在传输期间变化"); return (bytes, Convert.ToHexString(hash.GetHashAndReset()));
     }
 
+    /// <summary>One sender takes the file in order and puts each piece on its way, so the server gets them in order too; the
+    /// answers are waited for beside it, with at most <see cref="MaxInFlightBytes"/> (and <paramref name="pipelineDepth"/>
+    /// pieces) not yet answered. While the server's window is used up nothing holds a thread.</summary>
     async Task<(long Bytes, string Hash)> CopyPipelinedAsync(
         Stream input,
         SftpFileStream output,
@@ -248,10 +270,10 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
         IProgress<TransferProgress> progress,
         CancellationToken ct)
     {
-        int depth = Math.Clamp(pipelineDepth, 1, 64);
         int chunkSize = output.GetOptimalWriteLength(65536u);
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        using var slots = new SemaphoreSlim(depth, depth);
+        int depth = Math.Clamp(Math.Min(pipelineDepth, MaxInFlightBytes / chunkSize), 1, 128);
+        // Not disposed: a sender that had to be left behind (below) may still release it.
+        var slots = new SemaphoreSlim(depth, depth);
         using var abortCts = CancellationTokenSource.CreateLinkedTokenSource(ct, source.Closed);
         var transferToken = abortCts.Token;
 
@@ -262,9 +284,10 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
         int pendingCount = 0;
         Exception? firstWriteError = null;
         object errorGate = new();
-        var inFlight = new List<Task>(depth * 2);
 
         void TouchActivity() => Interlocked.Exchange(ref lastActivityTicks, Stopwatch.GetTimestamp());
+
+        void Abort() { try { abortCts.Cancel(); } catch (ObjectDisposedException) { } }
 
         void RecordError(Exception ex)
         {
@@ -272,13 +295,14 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
             {
                 firstWriteError ??= ex;
             }
-            try { abortCts.Cancel(); } catch { }
+            Abort();
         }
 
         void ReportAck(int n)
         {
             long totalAcked = Interlocked.Add(ref ackedBytes, n);
             TouchActivity();
+            source.TouchActivity();
             long prev = Interlocked.Read(ref highestReported);
             while (totalAcked > prev)
             {
@@ -292,29 +316,69 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
             }
         }
 
-        async Task SendChunkAsync(ulong serverOffset, byte[] chunk, int chunkLen)
+        async Task ObserveAckAsync(Task ack, int n)
         {
-            bool canReturnBuffer = false;
             try
             {
-                await output.WriteChunkAtAsync(serverOffset, chunk, 0, chunkLen, transferToken).ConfigureAwait(false);
-                canReturnBuffer = true;
-                ReportAck(chunkLen);
+                await ack.ConfigureAwait(false);
+                ReportAck(n);
             }
             catch (OperationCanceledException) when (transferToken.IsCancellationRequested)
             {
             }
             catch (Exception ex)
             {
-                if (ex is SftpException) canReturnBuffer = true;
                 RecordError(ex);
             }
             finally
             {
                 Interlocked.Decrement(ref pendingCount);
-                if (canReturnBuffer)
-                    ArrayPool<byte>.Shared.Return(chunk);
-                try { slots.Release(); } catch (ObjectDisposedException) { }
+                slots.Release();
+            }
+        }
+
+        async Task<(long Bytes, string Hash)> SendAsync()
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var inFlight = new List<Task>(depth * 2);
+            byte[] readScratch = ArrayPool<byte>.Shared.Rent(chunkSize);
+            long readBytes = 0;
+            try
+            {
+                while (true)
+                {
+                    int n = 0;
+                    while (n < chunkSize)
+                    {
+                        int got = await input.ReadAsync(readScratch.AsMemory(n, chunkSize - n), transferToken).ConfigureAwait(false);
+                        if (got == 0) break;
+                        if (Volatile.Read(ref pendingCount) == 0) TouchActivity();
+                        n += got;
+                    }
+                    if (n == 0) break;
+                    if (readBytes > length - n) throw new IOException("内容在传输时超过预先核对的长度");
+                    hash.AppendData(readScratch, 0, n);
+
+                    await slots.WaitAsync(transferToken).ConfigureAwait(false);
+                    // From here on it is the server's turn: no answer for IdleTimeout ends the transfer.
+                    Interlocked.Increment(ref pendingCount);
+                    Task ack = await output.QueueWriteChunkAtAsync((ulong)readBytes, readScratch.AsMemory(0, n), transferToken).ConfigureAwait(false);
+                    readBytes += n;
+                    if (inFlight.Count >= depth * 2) inFlight.RemoveAll(static t => t.IsCompleted);
+                    inFlight.Add(ObserveAckAsync(ack, n));
+                }
+                await Task.WhenAll(inFlight).ConfigureAwait(false);
+                return (readBytes, Convert.ToHexString(hash.GetHashAndReset()));
+            }
+            catch
+            {
+                Abort();
+                await Task.WhenAll(inFlight).ConfigureAwait(false);
+                throw;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(readScratch);
             }
         }
 
@@ -333,7 +397,7 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
                     if (elapsed >= idleLimitTicks)
                     {
                         Interlocked.Exchange(ref timedOutByWatchdog, 1);
-                        try { abortCts.Cancel(); } catch { }
+                        Abort();
                         return;
                     }
                 }
@@ -341,81 +405,35 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
             catch (OperationCanceledException) { }
         }, CancellationToken.None);
 
-        long readBytes = 0;
-        byte[] readScratch = ArrayPool<byte>.Shared.Rent(chunkSize);
-        Exception? loopError = null;
-        try
-        {
-            while (true)
-            {
-                lock (errorGate) { if (firstWriteError != null) break; }
-                int n = 0;
-                while (n < chunkSize)
-                {
-                    int got = await input.ReadAsync(readScratch.AsMemory(n, chunkSize - n), transferToken).ConfigureAwait(false);
-                    if (got == 0) break;
-                    if (Volatile.Read(ref pendingCount) == 0) TouchActivity();
-                    n += got;
-                }
-                if (n == 0) break;
-                if (readBytes > length - n) throw new IOException("内容在传输时超过预先核对的长度");
-                hash.AppendData(readScratch, 0, n);
-                ulong offset = (ulong)readBytes;
-                readBytes += n;
+        // One task for the whole file: reading, hashing, encrypting and sending are not for the caller's thread.
+        var sender = Task.Run(SendAsync, CancellationToken.None);
+        Task running = sender;
+        _ = running.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        await running.WaitAsync(transferToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        // It ends at once when it is stopped, or with the piece it has begun. Only a connection that takes nothing at all any
+        // more holds it, in the socket: it is then left behind, and ends with the connection.
+        if (!running.IsCompleted) await running.WaitAsync(SenderGrace).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        bool leftBehind = !running.IsCompleted;
+        Abort();
+        watchdogDone.Cancel();
+        await watchdog.ConfigureAwait(false);
 
-                await slots.WaitAsync(transferToken).ConfigureAwait(false);
-                lock (errorGate)
-                {
-                    if (firstWriteError != null)
-                    {
-                        slots.Release();
-                        break;
-                    }
-                }
-
-                byte[] chunk = ArrayPool<byte>.Shared.Rent(n);
-                Buffer.BlockCopy(readScratch, 0, chunk, 0, n);
-                Interlocked.Increment(ref pendingCount);
-                if (inFlight.Count >= depth * 2)
-                    inFlight.RemoveAll(static t => t.IsCompleted);
-                inFlight.Add(SendChunkAsync(offset, chunk, n));
-            }
-
-            await Task.WhenAll(inFlight).WaitAsync(transferToken).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            loopError = ex;
-        }
-        finally
-        {
-            try { abortCts.Cancel(); } catch { }
-            watchdogDone.Cancel();
-            try { await Task.WhenAll(inFlight).ConfigureAwait(false); } catch { }
-            try { await watchdog.ConfigureAwait(false); } catch { }
-            ArrayPool<byte>.Shared.Return(readScratch);
-        }
-
-        if (Volatile.Read(ref timedOutByWatchdog) == 1 && !ct.IsCancellationRequested && !source.Closed.IsCancellationRequested)
-        {
-            try { source.Dispose(); } catch { }
-            throw new TimeoutException("传输长时间无进展，已停止当前任务");
-        }
-        if (ct.IsCancellationRequested)
-            ct.ThrowIfCancellationRequested();
-        if (source.Closed.IsCancellationRequested)
-            source.Closed.ThrowIfCancellationRequested();
+        bool sourceClosed = source.Closed.IsCancellationRequested, timedOut = Volatile.Read(ref timedOutByWatchdog) == 1 && !ct.IsCancellationRequested && !sourceClosed;
+        // The channel has ended, or must not be used any more: the source says so to everybody who shows it. Closing it may
+        // wait for the socket the sender is in.
+        if (leftBehind) source.DisposeInBackground();
+        else if (!sourceClosed && (timedOut || !source.IsAvailable)) { try { source.Dispose(); } catch { } }
+        if (timedOut) throw new TimeoutException("传输长时间无进展，已停止当前任务");
+        ct.ThrowIfCancellationRequested();
+        if (sourceClosed) source.Closed.ThrowIfCancellationRequested();
 
         Exception? fatal;
         lock (errorGate) { fatal = firstWriteError; }
-        if (fatal != null)
-            ExceptionDispatchInfo.Capture(fatal).Throw();
-        if (loopError != null)
-            ExceptionDispatchInfo.Capture(loopError).Throw();
-
-        if (readBytes != length || Interlocked.Read(ref ackedBytes) != length)
+        if (fatal != null) ExceptionDispatchInfo.Capture(fatal).Throw();
+        var (bytes, contentHash) = await sender.ConfigureAwait(false);
+        if (bytes != length || Interlocked.Read(ref ackedBytes) != length)
             throw new IOException("内容长度在传输期间变化");
-        return (ackedBytes, Convert.ToHexString(hash.GetHashAndReset()));
+        return (bytes, contentHash);
     }
 
     public Task UploadAsync(UploadPlan plan, IProgress<TransferProgress> progress, CancellationToken ct) =>
@@ -426,7 +444,7 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
         using var reservation = await FileReservations.AcquireAsync(new[] { plan.Directory.Source }, ct);
         if (plan.Input.Stamp is not { Directory: false } stamp) throw new IOException("上传源不是普通文件");
         return await UploadContentAsync(plan.Directory, plan.Target, stamp.Length, plan.Input.Hash, plan.ReplaceApproved,
-            _ => Task.FromResult<Stream>(new FileStream(plan.Input.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, true)),
+            _ => Task.FromResult<Stream>(new FileStream(plan.Input.Path, new FileStreamOptions { Mode = FileMode.Open, Access = FileAccess.Read, Share = FileShare.Read, BufferSize = 262144, Options = FileOptions.Asynchronous | FileOptions.SequentialScan })),
             token => CheckLocal(plan.Input, token), progress, ct);
     }
 
@@ -453,7 +471,7 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
                 byPath = d.Source.PathStampWhenHandleFails && !await HandleAnswers(staging, token);
                 copied = options.WritePipelineDepth > 1
                     ? await CopyPipelinedAsync(input, staging, d.Source, length, options.WritePipelineDepth, progress, token)
-                    : await Copy(input, staging, length, progress, token);
+                    : await Copy(input, staging, d.Source, length, progress, token);
             }
             progress.Report(new(copied.Bytes, length, "校验内容"));
             if (expectedHash != null && copied.Hash != expectedHash)
@@ -463,11 +481,14 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
             {
                 try
                 {
+                    RemoteStamp? handleVersion = null;
                     if (options.MetadataOnlyVerification)
                     {
                         var initialHandleStamp = RemoteStamp.From(await Metadata(t => staging!.ReadHandleAttributesAsync(t), token));
                         if (initialHandleStamp is not { Regular: true, Link: false } || initialHandleStamp.Length != copied.Bytes)
                             throw new IOException("上传内容校验失败，未提交目标");
+                        // For a new file nothing is changed on the handle from here on: this is its version.
+                        if (target.Stamp == null) handleVersion = initialHandleStamp;
                     }
                     else
                     {
@@ -483,7 +504,7 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
                         var afterMode = await Metadata(t => staging!.ReadHandleAttributesAsync(t), token);
                         if (afterMode.PermissionBits != target.Stamp.Mode || afterMode.Size != copied.Bytes) throw new IOException("服务器未保留目标权限，未提交覆盖");
                     }
-                    var handleVersion = RemoteStamp.From(await Metadata(t => staging!.ReadHandleAttributesAsync(t), token));
+                    handleVersion ??= RemoteStamp.From(await Metadata(t => staging!.ReadHandleAttributesAsync(t), token));
                     if (handleVersion is not { Regular: true, Link: false } || handleVersion.Length != copied.Bytes)
                         throw new IOException("临时上传文件不完整或已被替换，未提交");
                     if (handleVersion != await Stat(d.Source, temp, token)) throw new IOException("临时上传路径已被替换，未提交");
@@ -603,7 +624,7 @@ public sealed partial class SafeTransfers(TransferPolicy? policy = null)
                 temporaryId = LocalStamp.Read(temp)!.Id;
                 try
                 {
-                    copied = await Copy(remoteInput, output, plan.Input.Stamp.Length, progress, token);
+                    copied = await Copy(remoteInput, output, d.Source, plan.Input.Stamp.Length, progress, token);
                 }
                 catch (TimeoutException)
                 {

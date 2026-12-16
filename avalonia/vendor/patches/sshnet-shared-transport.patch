@@ -45,31 +45,216 @@
              session.ServerIdentificationReceived -= Session_ServerIdentificationReceived;
 --- upstream/Channels/Channel.cs
 +++ forterm/Channels/Channel.cs
-@@ -18,7 +18,7 @@
+@@ -1,6 +1,8 @@
+ ﻿using System;
+ using System.Net.Sockets;
++using System.Runtime.ExceptionServices;
+ using System.Threading;
++using System.Threading.Tasks;
+ 
+ using Microsoft.Extensions.Logging;
+ 
+@@ -17,8 +19,12 @@
+     {
          private readonly Lock _serverWindowSizeLock = new Lock();
          private readonly Lock _messagingLock = new Lock();
-         private readonly Lock _sendDataLock = new Lock();
+-        private readonly Lock _sendDataLock = new Lock();
 -        private readonly uint _initialWindowSize;
 +        private readonly Lock _localWindowLock = new Lock();
++
++        // Forterm: one sender at a time, so that what one sends is never mixed with another's, also while it waits for
++        // the window without a thread (a lock cannot be held across that). Never disposed: there is nothing to free, and
++        // a sender may still be leaving it.
++        private readonly SemaphoreSlim _sendDataGate = new SemaphoreSlim(1, 1);
          private readonly ISession _session;
          private readonly ILogger _logger;
          private EventWaitHandle _channelClosedWaitHandle = new ManualResetEvent(initialState: false);
-@@ -27,6 +27,9 @@
+@@ -27,6 +33,17 @@
          private uint? _remoteChannelNumber;
          private uint? _remotePacketSize;
          private bool _isDisposed;
 +        private uint _initialWindowSize;
 +        private bool _windowByReader;
 +        private uint _consumed;
++
++        // Forterm: completed when the window has grown, or when the channel or its connection has ended (guarded by
++        // _serverWindowSizeLock; null while nobody waits).
++        private TaskCompletionSource _windowWaiter;
++        private volatile Exception _sessionError;
++
++        // How long a cancelled sender still waits to finish a message of which a part is with the server.
++        private const int PartialMessageGrace = 1000;
  
          /// <summary>
          /// Holds a value indicating whether the SSH_MSG_CHANNEL_CLOSE has been sent to the remote party.
-@@ -355,7 +358,42 @@
+@@ -341,8 +358,15 @@
+                 return;
+             }
  
-                     totalBytesToSend -= sizeOfCurrentMessage;
+-            lock (_sendDataLock)
++            _sendDataGate.Wait();
++            try
+             {
++                // It may have been closed while this was waiting for its turn.
++                if (!IsOpen)
++                {
++                    return;
++                }
++
+                 var totalBytesToSend = size;
+                 int sizeOfCurrentMessage;
+                 while ((sizeOfCurrentMessage = GetDataLengthThatCanBeSentInMessage(totalBytesToSend)) > 0)
+@@ -357,8 +381,196 @@
                      offset += sizeOfCurrentMessage;
+                 }
+             }
++            finally
++            {
++                _ = _sendDataGate.Release();
++            }
+         }
+ 
++        // Forterm: as SendData, but nothing waits on a thread while the server's window is used up, and a channel that
++        // has ended is an error. The wait for the window has no limit of its own: the caller's token is the limit.
++        // Cancelled before the first byte, nothing is sent. Cancelled later, the rest still goes out if the server takes
++        // it soon; if not, the channel ends, because whatever came next on it would be taken for the rest.
++        public async Task SendDataAsync(byte[] data, int offset, int size, CancellationToken cancellationToken)
++        {
++            await _sendDataGate.WaitAsync(cancellationToken).ConfigureAwait(false);
++
++            var sent = 0;
++            try
++            {
++                long? givesUpAt = null;
++                while (sent < size)
++                {
++                    if (sent == 0)
++                    {
++                        cancellationToken.ThrowIfCancellationRequested();
++                    }
++
++                    ThrowIfEnded();
++
++                    int length;
++                    Task adjusted = null;
++                    lock (_serverWindowSizeLock)
++                    {
++                        length = (int)Math.Min(Math.Min(RemotePacketSize, RemoteWindowSize), (uint)(size - sent));
++                        if (length > 0)
++                        {
++                            RemoteWindowSize -= (uint)length;
++                        }
++                        else
++                        {
++                            _windowWaiter ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
++                            adjusted = _windowWaiter.Task;
++                        }
++                    }
++
++                    if (adjusted is null)
++                    {
++                        _session.SendMessage(new ChannelDataMessage(RemoteChannelNumber, data, offset + sent, length));
++                        sent += length;
++                        continue;
++                    }
++
++                    // It may have ended just before there was somebody to wake. A server that has said it will send no
++                    // more will not ask for more either.
++                    ThrowIfEnded();
++                    if (_eofMessageReceived)
++                    {
++                        throw new SshException("The server ended the channel's data before it took all of this.");
++                    }
++
++                    if (sent == 0)
++                    {
++                        await adjusted.WaitAsync(cancellationToken).ConfigureAwait(false);
++                    }
++                    else if (!cancellationToken.IsCancellationRequested)
++                    {
++                        await adjusted.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
++                    }
++                    else
++                    {
++                        givesUpAt ??= Environment.TickCount64 + PartialMessageGrace;
++                        var left = givesUpAt.Value - Environment.TickCount64;
++                        if (left <= 0)
++                        {
++                            throw new SshOperationTimeoutException("The server took only a part of a message that was cancelled.");
++                        }
++
++                        await adjusted.WaitAsync(TimeSpan.FromMilliseconds(left)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
++                    }
 +                }
 +            }
++            catch (Exception ex) when (sent > 0)
++            {
++                EndAfterPartOfMessage(ex);
++                throw;
++            }
++            finally
++            {
++                _ = _sendDataGate.Release();
++            }
++        }
++
++        private void ThrowIfEnded()
++        {
++            if (_sessionError is { } error)
++            {
++                ExceptionDispatchInfo.Capture(error).Throw();
++            }
++
++            if (!IsConnected)
++            {
++                throw new SshConnectionException("Client not connected.");
++            }
++
++            if (!IsOpen || _closeMessageSent || _closeMessageReceived || _eofMessageSent)
++            {
++                throw new SshException("Channel was closed.");
++            }
++        }
++
++        // The server is told (its answer is not waited for), nothing is sent on this channel any more, and everybody who
++        // waits for something on it hears why.
++        private void EndAfterPartOfMessage(Exception cause)
++        {
++            if (!IsOpen)
++            {
++                return;
++            }
++
++            // Close holds this while it waits for the server; then it is being closed already.
++            if (_messagingLock.TryEnter())
++            {
++                try
++                {
++                    if (!_closeMessageSent && IsConnected && TrySendMessage(new ChannelCloseMessage(RemoteChannelNumber)))
++                    {
++                        _closeMessageSent = true;
++                    }
++                }
++                finally
++                {
++                    _messagingLock.Exit();
++                }
++            }
++
++            IsOpen = false;
++            OnChannelException(cause);
++        }
++
++        private void WakeSender()
++        {
++            TaskCompletionSource waiter;
++            lock (_serverWindowSizeLock)
++            {
++                waiter = _windowWaiter;
++                _windowWaiter = null;
++            }
++
++            _ = waiter?.TrySetResult();
 +        }
 +
 +        // Forterm: sends as much of the data as the server's window allows just now (at most a packet), and never
@@ -82,7 +267,9 @@
 +                return -1;
 +            }
 +
-+            lock (_sendDataLock)
++            // Not long: whoever sends on a channel used like this never waits for the window.
++            _sendDataGate.Wait();
++            try
 +            {
 +                uint length;
 +                lock (_serverWindowSizeLock)
@@ -94,7 +281,7 @@
 +                    }
 +
 +                    RemoteWindowSize -= length;
-                 }
++                }
 +
 +                if (length == 0)
 +                {
@@ -104,25 +291,88 @@
 +
 +                _session.SendMessage(new ChannelDataMessage(RemoteChannelNumber, data, offset, (int)length));
 +                return (int)length;
++            }
++            finally
++            {
++                _ = _sendDataGate.Release();
++            }
++        }
++
+         /// <summary>
+         /// Called when channel window need to be adjust.
+         /// </summary>
+@@ -371,6 +583,7 @@
              }
+ 
+             _ = _channelServerWindowAdjustWaitHandle.Set();
++            WakeSender();
          }
  
-@@ -392,6 +430,9 @@
-         protected virtual void OnExtendedData(byte[] data, uint dataTypeCode)
+         /// <summary>
+@@ -393,6 +606,9 @@
          {
              AdjustDataWindow(data.Length);
-+
+ 
 +            // Forterm: nobody reads this data later.
 +            ReleaseWindow(data.Length);
- 
++
              ExtendedDataReceived?.Invoke(this, new ChannelExtendedDataEventArgs(LocalChannelNumber, data, dataTypeCode));
          }
-@@ -763,12 +804,77 @@
-                 catch (Exception ex)
-                 {
+ 
+@@ -402,6 +618,7 @@
+         protected virtual void OnEof()
+         {
+             _eofMessageReceived = true;
++            WakeSender();
+ 
+             EndOfData?.Invoke(this, new ChannelEventArgs(LocalChannelNumber));
+         }
+@@ -412,6 +629,7 @@
+         protected virtual void OnClose()
+         {
+             _closeMessageReceived = true;
++            WakeSender();
+ 
+             // Signal that SSH_MSG_CHANNEL_CLOSE message was received from server.
+             // We need to signal this before invoking Close() as it may very well
+@@ -554,6 +772,7 @@
+                     if (TrySendMessage(new ChannelCloseMessage(RemoteChannelNumber)))
+                     {
+                         _closeMessageSent = true;
++                        WakeSender();
+ 
+                         // only wait for the channel to be closed by the server if we didn't send a
+                         // SSH_MSG_CHANNEL_CLOSE as response to a SSH_MSG_CHANNEL_CLOSE sent by the
+@@ -571,6 +790,7 @@
+                     // mark sure the channel is marked closed before we raise the Closed event
+                     // this also ensures don't raise the Closed event more than once
+                     IsOpen = false;
++                    WakeSender();
+ 
+                     if (_closeMessageReceived)
+                     {
+@@ -592,6 +812,7 @@
+         private void Session_Disconnected(object sender, EventArgs e)
+         {
+             IsOpen = false;
++            WakeSender();
+ 
+             try
+             {
+@@ -619,6 +840,9 @@
+ 
+         private void Session_ErrorOccurred(object sender, ExceptionEventArgs e)
+         {
++            _sessionError = e.Exception;
++            WakeSender();
++
+             try
+             {
+                 OnErrorOccurred(e.Exception);
+@@ -765,10 +989,75 @@
                      OnChannelException(ex);
-+                }
-+            }
+                 }
+             }
 +        }
 +
 +        // Forterm: the server may send only this much before the reader has taken it. The window is
@@ -133,8 +383,8 @@
 +            _initialWindowSize = size;
 +            LocalWindowSize = size;
 +            _windowByReader = true;
-+        }
-+
+         }
+ 
 +        // Forterm: the reader has taken this much (see LimitWindow). Sent in quarters of the window.
 +        internal void ReleaseWindow(int count)
 +        {
@@ -160,7 +410,7 @@
 +                    }
 +
 +                    give = _consumed;
-                 }
++                }
 +
 +                SendMessage(new ChannelWindowAdjustMessage(RemoteChannelNumber, give));
 +
@@ -170,7 +420,7 @@
 +                    _consumed -= give;
 +                    LocalWindowSize += give;
 +                }
-             }
++            }
 +            finally
 +            {
 +                if (mayTell)
@@ -178,8 +428,8 @@
 +                    _messagingLock.Exit();
 +                }
 +            }
-         }
- 
++        }
++
          private void AdjustDataWindow(int count)
          {
 +            if (_windowByReader)
@@ -227,6 +477,36 @@
              ReleaseSemaphore();
              _ = _channelOpenResponseWaitHandle.Set();
          }
+--- upstream/Channels/IChannel.cs
++++ forterm/Channels/IChannel.cs
+@@ -1,4 +1,6 @@
+ ﻿using System;
++using System.Threading;
++using System.Threading.Tasks;
+ 
+ using Renci.SshNet.Common;
+ using Renci.SshNet.Messages.Connection;
+@@ -110,6 +112,20 @@
+         void SendData(byte[] data, int offset, int size);
+ 
+         /// <summary>
++        /// Forterm: sends the data as one uninterrupted run of SSH_MSG_CHANNEL_DATA messages, without holding a thread
++        /// while the remote window is used up.
++        /// </summary>
++        /// <param name="data">An array of <see cref="byte"/> containing the payload to send.</param>
++        /// <param name="offset">The zero-based offset in <paramref name="data"/> at which to begin taking data from.</param>
++        /// <param name="size">The number of bytes of <paramref name="data"/> to send.</param>
++        /// <param name="cancellationToken">The token to monitor for cancellation requests.</param>
++        /// <returns>
++        /// A task that completes once all of the data is sent. When it fails, either nothing was sent or the channel
++        /// is no longer open.
++        /// </returns>
++        Task SendDataAsync(byte[] data, int offset, int size, CancellationToken cancellationToken);
++
++        /// <summary>
+         /// Sends a SSH_MSG_CHANNEL_EOF message to the remote server.
+         /// </summary>
+         /// <exception cref="InvalidOperationException">The channel is closed.</exception>
 --- /dev/null
 +++ forterm/Common/SshChannelOpenException.Forterm.cs
 @@ -0,0 +1,20 @@
@@ -250,6 +530,70 @@
 +        public string Description { get; }
 +    }
 +}
+--- upstream/Connection/ConnectorBase.cs
++++ forterm/Connection/ConnectorBase.cs
+@@ -47,9 +47,7 @@
+             {
+                 SocketAbstraction.Connect(socket, endPoint, timeout);
+ 
+-                const int socketBufferSize = 10 * Session.MaximumSshPacketSize;
+-                socket.SendBufferSize = socketBufferSize;
+-                socket.ReceiveBufferSize = socketBufferSize;
++                RaiseSocketBuffers(socket);
+                 return socket;
+             }
+             catch (Exception)
+@@ -77,9 +75,7 @@
+             {
+                 await SocketAbstraction.ConnectAsync(socket, endPoint, cancellationToken).ConfigureAwait(false);
+ 
+-                const int socketBufferSize = 2 * Session.MaximumSshPacketSize;
+-                socket.SendBufferSize = socketBufferSize;
+-                socket.ReceiveBufferSize = socketBufferSize;
++                RaiseSocketBuffers(socket);
+                 return socket;
+             }
+             catch (Exception)
+@@ -89,6 +85,39 @@
+             }
+         }
+ 
++        // Forterm: a connection can have no more under way than these buffers hold; upstream's 134 KiB held uploads over
++        // a long line to a fraction of what it carries. They are only ever raised. On Windows the receive buffer is left
++        // alone: setting it, to whatever size, turns off the system's own tuning of the receive window.
++        private static void RaiseSocketBuffers(Socket socket)
++        {
++            Raise(static s => s.SendBufferSize, static (s, size) => s.SendBufferSize = size);
++
++            if (!OperatingSystem.IsWindows())
++            {
++                Raise(static s => s.ReceiveBufferSize, static (s, size) => s.ReceiveBufferSize = size);
++            }
++
++            void Raise(Func<Socket, int> current, Action<Socket, int> set)
++            {
++                foreach (var size in (ReadOnlySpan<int>)[4 * 1024 * 1024, 1024 * 1024])
++                {
++                    try
++                    {
++                        if (current(socket) < size)
++                        {
++                            set(socket, size);
++                        }
++
++                        return;
++                    }
++                    catch (SocketException)
++                    {
++                        // More than this system allows: the next smaller size, or what it gave by itself.
++                    }
++                }
++            }
++        }
++
+         protected static byte SocketReadByte(Socket socket)
+         {
+             var buffer = new byte[1];
 --- upstream/ConnectionInfo.cs
 +++ forterm/ConnectionInfo.cs
 @@ -515,5 +515,18 @@
@@ -413,6 +757,33 @@
  
          /// <summary>
          /// Gets the remote working directory.
+@@ -355,6 +356,26 @@
+         Task RequestWriteAsync(byte[] handle, ulong serverOffset, byte[] data, int offset, int length, CancellationToken cancellationToken);
+ 
+         /// <summary>
++        /// Forterm: sends a <c>SSH_FXP_WRITE</c> request and does not wait for its answer, so that one caller can keep
++        /// several under way; they reach the server in the order of the calls.
++        /// </summary>
++        /// <param name="handle">The handle.</param>
++        /// <param name="serverOffset">The the zero-based offset (in bytes) relative to the beginning of the file that the write must start at.</param>
++        /// <param name="data">The data to write. It is copied: the caller may use it again once the request is sent.</param>
++        /// <param name="cancellationToken">The token to monitor for cancellation requests.</param>
++        /// <returns>
++        /// A task that completes once the request is sent. Its result completes with the server's answer, fails when the
++        /// subsystem ends, and is cancelled by <paramref name="cancellationToken"/>; it has no time limit of its own,
++        /// because with a lot under way on a slow line the last answer takes long although nothing is wrong.
++        /// </returns>
++        Task<Task> QueueWriteAsync(byte[] handle, ulong serverOffset, ReadOnlyMemory<byte> data, CancellationToken cancellationToken);
++
++        /// <summary>
++        /// Forterm: gets when the server last answered a request (<see cref="Environment.TickCount64"/>; 0 when it has not).
++        /// </summary>
++        long LastAnswer { get; }
++
++        /// <summary>
+         /// Performs a <c>SSH_FXP_CLOSE</c> request.
+         /// </summary>
+         /// <param name="handle">The handle.</param>
 --- upstream/Sftp/Requests/SftpMkDirRequest.cs
 +++ forterm/Sftp/Requests/SftpMkDirRequest.cs
 @@ -35,7 +35,7 @@
@@ -470,7 +841,7 @@
          {
 --- /dev/null
 +++ forterm/Sftp/SftpFileStream.Forterm.cs
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,179 @@
 +#nullable enable
 +using System;
 +using System.Threading;
@@ -610,43 +981,28 @@
 +            return (int)optimal;
 +        }
 +
-+        /// <summary>Sends a single <c>SSH_FXP_WRITE</c> at <paramref name="serverOffset"/> and awaits its
-+        /// <c>SSH_FXP_STATUS</c> acknowledgement. Runs dispatch off the caller's thread with <c>WaitAsync(ct)</c> so an
-+        /// exhausted SSH channel window (<c>RemoteWindowSize == 0</c>) cannot block cancellation or idle timeouts.</summary>
-+        public async Task WriteChunkAtAsync(ulong serverOffset, byte[] data, int offset, int length, CancellationToken ct)
++        /// <summary>Sends a single <c>SSH_FXP_WRITE</c> at <paramref name="serverOffset"/> and returns once it is on its
++        /// way; the task returned completes with the server's <c>SSH_FXP_STATUS</c>. One caller at a time: its pieces then
++        /// reach the server in order. <paramref name="data"/> is copied and may be used again after the first await. An
++        /// exhausted channel window is waited for without a thread, until <paramref name="ct"/> is cancelled.</summary>
++        public async Task<Task> QueueWriteChunkAtAsync(ulong serverOffset, ReadOnlyMemory<byte> data, CancellationToken ct)
 +        {
 +            ThrowIfNotWriteable();
-+            ValidateBufferArguments(data, offset, length);
 +            ct.ThrowIfCancellationRequested();
 +            InvalidateReads();
 +            if (_writeBuffer.ActiveLength > 0)
 +            {
-+                var flush = Task.Run(() => FlushAsync(ct), ct);
-+                _ = flush.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-+                await flush.WaitAsync(ct).ConfigureAwait(false);
++                await FlushAsync(ct).ConfigureAwait(false);
 +            }
 +
-+            if (length == 0)
++            if (data.IsEmpty)
 +            {
-+                return;
++                return Task.CompletedTask;
 +            }
 +
-+            var work = Task.Run(() => _session.RequestWriteAsync(Handle, serverOffset, data, offset, length, ct), ct);
-+            _ = work.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-+            await work.WaitAsync(ct).ConfigureAwait(false);
-+
-+            long endOffset = checked((long)serverOffset + length);
-+            long current = Interlocked.Read(ref _position);
-+            while (endOffset > current)
-+            {
-+                long observed = Interlocked.CompareExchange(ref _position, endOffset, current);
-+                if (observed == current)
-+                {
-+                    break;
-+                }
-+
-+                current = observed;
-+            }
++            var answer = await _session.QueueWriteAsync(Handle, serverOffset, data, ct).ConfigureAwait(false);
++            _position = Math.Max(_position, checked((long)serverOffset + data.Length));
++            return answer;
 +        }
 +
 +        /// <summary>Seeds the read-ahead pipeline with an explicit known file length and bounded concurrency at the
@@ -706,7 +1062,15 @@
  
          /// <inheritdoc/>
          public string WorkingDirectory { get; private set; }
-@@ -242,6 +247,12 @@
+@@ -36,6 +41,7 @@
+         public uint ProtocolVersion { get; private set; }
+ 
+         private long _requestId;
++        private long _lastAnswer;
+ 
+         /// <summary>
+         /// Gets the next request id for sftp session.
+@@ -242,6 +248,12 @@
  
          protected override void OnChannelOpen()
          {
@@ -719,7 +1083,7 @@
              SendMessage(new SftpInitRequest(MaximumSupportedVersion));
  
              WaitOnHandle(_sftpVersionConfirmed, OperationTimeout);
-@@ -251,12 +262,48 @@
+@@ -251,12 +263,48 @@
                  throw new NotSupportedException(string.Format(CultureInfo.CurrentCulture, "Server SFTP version {0} is not supported.", ProtocolVersion));
              }
  
@@ -770,7 +1134,7 @@
              // If the buffer is empty then skip a copy and read packets
              // directly out of the given data.
              if (_buffer.ActiveLength == 0)
-@@ -333,6 +380,7 @@
+@@ -333,6 +381,7 @@
                  {
                      ProtocolVersion = versionResponse.Version;
                      _supportedExtensions = versionResponse.Extensions;
@@ -778,12 +1142,94 @@
  
                      _ = _sftpVersionConfirmed.Set();
                  }
---- upstream/SftpClient.cs
-+++ forterm/SftpClient.cs
-@@ -282,6 +282,69 @@
-             _bufferSize = 1024 * 32;
+@@ -668,9 +717,70 @@
+             }
+ 
+             return WaitOnHandleAsync(tcs, OperationTimeout, cancellationToken);
++        }
++
++        /// <inheritdoc/>
++        public async Task<Task> QueueWriteAsync(byte[] handle, ulong serverOffset, ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
++        {
++            cancellationToken.ThrowIfCancellationRequested();
++
++            var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
++
++            using var buffer = new SftpWriteRequestBuffer(handle, serverOffset, data.Span, usePool: true);
++            buffer.RequestId = NextRequestId;
++
++            var request = new SftpWriteRequest(ProtocolVersion,
++                                               buffer,
++                                               response =>
++                                               {
++                                                   if (response.StatusCode == StatusCode.Ok)
++                                                   {
++                                                       _ = answer.TrySetResult(true);
++                                                   }
++                                                   else if (answer.TrySetException(GetSftpException(response)))
++                                                   {
++                                                       // Nobody may be waiting for it any more.
++                                                       _ = answer.Task.Exception;
++                                                   }
++                                               });
++
++            lock (_requests)
++            {
++                _requests.Add(request.RequestId, request);
++            }
++
++            try
++            {
++                var message = request.GetBytes();
++                await SendDataAsync(message.Array, message.Offset, message.Count, cancellationToken).ConfigureAwait(false);
++            }
++            catch
++            {
++                // Nothing of it was sent, or the subsystem has ended: there will be no answer.
++                lock (_requests)
++                {
++                    _ = _requests.Remove(request.RequestId);
++                }
++
++                throw;
++            }
++
++            return AnswerAsync(answer.Task, cancellationToken);
++        }
++
++        private async Task AnswerAsync(Task answer, CancellationToken cancellationToken)
++        {
++            var first = await Task.WhenAny(answer, WhenOver()).WaitAsync(cancellationToken).ConfigureAwait(false);
++            await first.ConfigureAwait(false);
          }
  
+         /// <inheritdoc/>
++        public long LastAnswer
++        {
++            get { return Interlocked.Read(ref _lastAnswer); }
++        }
++
++        /// <inheritdoc/>
+         public SftpFileAttributes RequestLStat(string path)
+         {
+             SftpException exception = null;
+@@ -1690,6 +1800,8 @@
+ 
+         private void HandleResponse(SftpResponse response)
+         {
++            Interlocked.Exchange(ref _lastAnswer, Environment.TickCount64);
++
+             SftpRequest request;
+             lock (_requests)
+             {
+--- upstream/SftpClient.cs
++++ forterm/SftpClient.cs
+@@ -280,8 +280,73 @@
+         {
+             _operationTimeout = Timeout.Infinite;
+             _bufferSize = 1024 * 32;
++        }
++
 +        // Forterm extension: only opens the SFTP subsystem on the owner's
 +        // existing authenticated transport; disposal releases this channel.
 +        internal SftpClient(SshClient owner) : base(owner.ConnectionInfo, false)
@@ -791,8 +1237,8 @@
 +            _operationTimeout = 30000;
 +            _bufferSize = 32768;
 +            AttachBorrowedSession(owner.Session ?? throw new InvalidOperationException("SSH transport is closed."));
-+        }
-+
+         }
+ 
 +        // Forterm: guard APIs intentionally do not REALPATH before LSTAT,
 +        // otherwise a final symlink would disappear before the caller checks it.
 +        public Task<SftpFileAttributes> LStatRawAsync(string absolutePath, CancellationToken ct)
@@ -845,6 +1291,8 @@
 +            ct.ThrowIfCancellationRequested(); var attrs = new SftpFileAttributes(default, default, 0, 0, 0, 0, null); attrs.SetPermissions(octalDigits);
 +            return Task.Run(() => session.RequestSetStat(absolutePath, attrs), CancellationToken.None).WaitAsync(ct);
 +        }
++        // Forterm: when the server last answered anything on this channel (Environment.TickCount64; 0: never).
++        public long LastAnswer => _sftpSession?.LastAnswer ?? 0;
 +        public bool SupportsAtomicReplacement => _sftpSession?.SupportsExtension("posix-rename@openssh.com") == true;
 +
          #endregion Constructors
@@ -1072,7 +1520,7 @@
  
 --- upstream/SubsystemSession.cs
 +++ forterm/SubsystemSession.cs
-@@ -30,8 +30,18 @@
+@@ -30,8 +30,21 @@
          private EventWaitHandle _errorOccurredWaitHandle = new ManualResetEvent(initialState: false);
          private EventWaitHandle _sessionDisconnectedWaitHandle = new ManualResetEvent(initialState: false);
          private EventWaitHandle _channelClosedWaitHandle = new ManualResetEvent(initialState: false);
@@ -1084,6 +1532,9 @@
 +        private uint? _exitStatus;
 +        private volatile bool _endSeen;
          private bool _isDisposed;
++        // Forterm: see WhenOver.
++        private readonly Lock _overLock = new Lock();
++        private TaskCompletionSource<object> _over;
  
 +        /// <summary>Forterm: <see cref="ConnectionInfo.SubsystemEndsWaits"/> of this connection, as it was at connect.</summary>
 +        protected bool EndsWaits { get; private set; }
@@ -1091,24 +1542,29 @@
          /// <inheritdoc/>
          public int OperationTimeout { get; set; }
  
-@@ -118,7 +128,16 @@
+@@ -118,7 +131,21 @@
              _ = _sessionDisconnectedWaitHandle.Reset();
              _ = _sessionDisconnectedWaitHandle.Reset();
              _ = _channelClosedWaitHandle.Reset();
 +            _ = _channelEndedWaitHandle.Reset();
 +            _exitStatus = null;
 +            _endSeen = false;
++            lock (_overLock)
++            {
++                _over = null;
++            }
+ 
 +            lock (_errorOutput)
 +            {
 +                _errorOutput.SetLength(0);
 +            }
- 
++
 +            EndsWaits = _session.ConnectionInfo is ConnectionInfo { SubsystemEndsWaits: true };
 +
              _session.ErrorOccured += Session_ErrorOccurred;
              _session.Disconnected += Session_Disconnected;
  
-@@ -126,6 +145,16 @@
+@@ -126,6 +153,16 @@
              _channel.DataReceived += Channel_DataReceived;
              _channel.Exception += Channel_Exception;
              _channel.Closed += Channel_Closed;
@@ -1125,7 +1581,7 @@
              _channel.Open();
  
              if (!_channel.SendSubsystemRequest(_subsystemName))
-@@ -156,6 +185,13 @@
+@@ -156,6 +193,13 @@
                  channel.DataReceived -= Channel_DataReceived;
                  channel.Exception -= Channel_Exception;
                  channel.Closed -= Channel_Closed;
@@ -1139,12 +1595,72 @@
                  channel.Dispose();
              }
          }
-@@ -229,9 +265,68 @@
-         private void Channel_Closed(object sender, ChannelEventArgs e)
-         {
-             _ = _channelClosedWaitHandle?.Set();
+@@ -181,9 +225,61 @@
+             EnsureSessionIsOpen();
+ 
+             _channel.SendData(data, offset, count);
 +        }
 +
++        /// <summary>
++        /// Forterm: sends one message to the subsystem; no thread is held while the server's window is used up.
++        /// </summary>
++        /// <param name="data">The data to be sent.</param>
++        /// <param name="offset">The zero-based byte offset in <paramref name="data"/> at which to begin sending bytes.</param>
++        /// <param name="count">The number of bytes to send.</param>
++        /// <param name="cancellationToken">The token to monitor for cancellation requests.</param>
++        /// <returns>
++        /// A task that completes once all of it is sent. When it fails, either nothing was sent or the subsystem has ended.
++        /// </returns>
++        protected async Task SendDataAsync(byte[] data, int offset, int count, CancellationToken cancellationToken)
++        {
++            ObjectDisposedException.ThrowIf(_isDisposed, this);
++
++            if (_channel is not { IsOpen: true } channel)
++            {
++                throw new InvalidOperationException("The session is not open.");
++            }
++
++            try
++            {
++                await channel.SendDataAsync(data, offset, count, cancellationToken).ConfigureAwait(false);
++            }
++            catch (SshException) when (_endSeen)
++            {
++                throw Ended();
++            }
+         }
+ 
+         /// <summary>
++        /// Forterm: a task that never succeeds and fails when the subsystem will not answer any more, for whatever reason
++        /// <see cref="WaitOnHandleAsync{T}"/> would give. Any number of queued requests share it, where each would otherwise
++        /// register four wait handles of its own.
++        /// </summary>
++        protected Task WhenOver()
++        {
++            lock (_overLock)
++            {
++                if (_over is null)
++                {
++                    _over = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
++                    _ = WaitOnHandleAsync(_over, Timeout.Infinite, CancellationToken.None)
++                        .ContinueWith(static over => _ = over.Exception,
++                                      CancellationToken.None,
++                                      TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
++                                      TaskScheduler.Default);
++                }
++
++                return _over.Task;
++            }
++        }
++
++        /// <summary>
+         /// Called when channel is open.
+         /// </summary>
+         protected abstract void OnChannelOpen();
+@@ -231,7 +327,66 @@
+             _ = _channelClosedWaitHandle?.Set();
+         }
+ 
 +        private void Channel_ExtendedDataReceived(object sender, ChannelExtendedDataEventArgs e)
 +        {
 +            lock (_errorOutput)
@@ -1183,8 +1699,8 @@
 +        {
 +            _endSeen = true;
 +            _ = _channelEndedWaitHandle?.Set();
-         }
- 
++        }
++
          /// <summary>
 +        /// Forterm: what the server sent on the channel that is not the subsystem's own data (SFTP: what came before its
 +        /// version and was no version), at most 2 KiB.
@@ -1208,7 +1724,7 @@
          /// Waits a specified time for a given <see cref="WaitHandle"/> to get signaled.
          /// </summary>
          /// <param name="waitHandle">The handle to wait for.</param>
-@@ -246,7 +341,8 @@
+@@ -246,7 +401,8 @@
                      _errorOccurredWaitHandle,
                      _sessionDisconnectedWaitHandle,
                      _channelClosedWaitHandle,
@@ -1218,7 +1734,7 @@
                  };
  
              var result = WaitHandle.WaitAny(waitHandles, millisecondsTimeout);
-@@ -258,9 +354,12 @@
+@@ -258,9 +414,12 @@
                  case 1:
                      throw new SshException("Connection was closed by the server.");
                  case 2:
@@ -1232,7 +1748,7 @@
                  case WaitHandle.WaitTimeout:
                      throw new SshOperationTimeoutException("Operation has timed out.");
                  default:
-@@ -300,9 +399,14 @@
+@@ -300,9 +459,14 @@
  
                  using RegisteredWait channelClosedReg = new(
                      _channelClosedWaitHandle,
@@ -1248,7 +1764,7 @@
                  using var timeoutCts = new CancellationTokenSource(millisecondsTimeout);
                  using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
  
-@@ -358,7 +462,9 @@
+@@ -358,7 +522,9 @@
                  case 1:
                      throw new SshException("Connection was closed by the server.");
                  case 2:
@@ -1259,7 +1775,7 @@
                  case WaitHandle.WaitTimeout:
                      throw new SshOperationTimeoutException("Operation has timed out.");
                  default:
-@@ -375,7 +481,8 @@
+@@ -375,7 +541,8 @@
                      _sessionDisconnectedWaitHandle,
                      _channelClosedWaitHandle,
                      waitHandle1,
@@ -1269,7 +1785,23 @@
                  };
          }
  
-@@ -467,8 +574,35 @@
+@@ -446,6 +613,15 @@
+             {
+                 Disconnect();
+ 
++                lock (_overLock)
++                {
++                    _over ??= new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
++                    if (_over.TrySetException(new SshException("Channel was closed.")))
++                    {
++                        _ = _over.Task.Exception;
++                    }
++                }
++
+                 var errorOccurredWaitHandle = _errorOccurredWaitHandle;
+                 if (errorOccurredWaitHandle != null)
+                 {
+@@ -467,8 +643,35 @@
                      channelClosedWaitHandle.Dispose();
                  }
  

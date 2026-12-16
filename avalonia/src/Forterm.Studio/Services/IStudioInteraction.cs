@@ -11,6 +11,10 @@ public interface IStudioInteraction
     /// Callers clear the returned array after use.</summary>
     Task<string[]?> AskCredentialsAsync(CredentialChallenge challenge, CancellationToken ct);
 
+    /// <summary>A picture captcha of a bastion's login page, shown with "换一张": the user reads and types it. Null when
+    /// cancelled. Nothing in Studio ever reads the picture itself.</summary>
+    Task<string?> AskCaptchaAsync(CaptchaQuestion question, CancellationToken ct);
+
     /// <summary>First-use or changed host key. False rejects the connection.</summary>
     Task<bool> ConfirmHostKeyAsync(HostKeyQuestion question, CancellationToken ct);
 
@@ -57,6 +61,10 @@ public interface IStudioInteraction
     /// neither is there. Null when it can.</summary>
     string? DesktopClientMissing(bool vnc, string vendor = Bastion.BastionVendor.Fort);
 
+    /// <summary>The same for SSH, or SFTP with <paramref name="files"/>, of a vendor whose page hands them to its own client
+    /// too (<see cref="Bastion.BastionVendor.SessionsByClient"/>).</summary>
+    string? SessionClientMissing(bool files, string vendor);
+
     /// <summary>Hands a validated client address to <paramref name="vendor"/>'s client, as the page's <c>window.location.href</c>
     /// does (explicit user action); null when the system started it, otherwise what it said (never the address).</summary>
     Task<string?> StartDesktopClientAsync(string address, string vendor = Bastion.BastionVendor.Fort);
@@ -88,6 +96,10 @@ public interface IStudioInteraction
     /// <summary>New/edit tunnel; null when cancelled.</summary>
     Task<Library.TunnelDefinition?> EditTunnelAsync(Library.TunnelDefinition? existing, IReadOnlyList<Library.StudioProfile> sshProfiles);
 }
+
+/// <summary>A captcha to type: what is being logged into, the picture as the portal sent it, what was wrong with the answer
+/// before (or null), and how to get another picture (the one before is no longer valid then).</summary>
+public sealed record CaptchaQuestion(string Context, byte[] Picture, string? Notice, Func<CancellationToken, Task<byte[]>> Another);
 
 /// <summary>Requested permission change. <see cref="FileMode"/> applies to files inside a recursive
 /// directory change; null keeps those files unchanged. <see cref="UseSudo"/> applies through sudo

@@ -90,7 +90,7 @@ public sealed class BastionVendorSeamTests
     [AvaloniaFact]
     public void OldAccountsDefaultToFortAndUnknownVendorsAreRejected()
     {
-        Assert.Equal([BastionKind.Sangfor, BastionKind.Yab], BastionKind.All);
+        Assert.Equal([BastionKind.Sangfor, BastionKind.Yab, BastionKind.Huawei], BastionKind.All);
         Assert.True(BastionVendor.IsKnown(""));
         foreach (string? bad in new[] { null, "unknown", Vendor2, "\n", "fort\0", "\t", new string('a', 65) })
             Assert.False(BastionVendor.IsKnown(bad));
@@ -186,7 +186,7 @@ public sealed class BastionVendorSeamTests
                 Assert.Same(Kind2, BastionKind.Of(valid with { Vendor = Vendor2 }));
             }
             Assert.False(BastionVendor.IsKnown(Vendor2));
-            Assert.Equal([BastionKind.Sangfor, BastionKind.Yab], BastionKind.All);
+            Assert.Equal([BastionKind.Sangfor, BastionKind.Yab, BastionKind.Huawei], BastionKind.All);
         }
         finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
     }

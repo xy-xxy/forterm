@@ -321,10 +321,30 @@ public sealed class SftpLease : IRemoteFileSource
     { Owner = owner; Client = client; PathStampWhenHandleFails = options?.PathStampWhenHandleFails == true; this.lease = lease; ownerClosed = transportClosed.Register(() => ThreadPool.QueueUserWorkItem(_ => { try { Dispose(); } catch { } })); if (options is { KeepAliveEnabled: true, SftpProbeEnabled: true }) _ = Heartbeat(options); }
     async Task Heartbeat(SessionConnectOptions options)
     {
-        try { using var timer = new PeriodicTimer(TimeSpan.FromSeconds(options.KeepAliveSeconds)); while (await timer.WaitForNextTickAsync(Closed)) { using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Closed); timeout.CancelAfter(TimeSpan.FromSeconds(8)); string? directory; lock (directoryGate) directory = probeDirectory; if (directory == null && HasWorkingDirectory) directory = Client.WorkingDirectory; if (string.IsNullOrEmpty(directory)) continue; await Client.LStatRawAsync(directory, timeout.Token).WaitAsync(timeout.Token); } }
+        long busy = Math.Min(5, options.KeepAliveSeconds) * 1000L;
+        try
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(options.KeepAliveSeconds));
+            while (await timer.WaitForNextTickAsync(Closed))
+            {
+                // A transfer that is being answered shows that the channel is alive. A question now would wait behind
+                // everything the transfer has under way, and the 8 seconds would end a healthy channel.
+                long asked = Environment.TickCount64;
+                if (asked - Interlocked.Read(ref lastActivity) < busy) continue;
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Closed); timeout.CancelAfter(TimeSpan.FromSeconds(8)); string? directory; lock (directoryGate) directory = probeDirectory; if (directory == null && HasWorkingDirectory) directory = Client.WorkingDirectory; if (string.IsNullOrEmpty(directory)) continue;
+                try { await Client.LStatRawAsync(directory, timeout.Token).WaitAsync(timeout.Token); }
+                // A transfer began, or went on, after the question: the same.
+                catch (OperationCanceledException) when (!Closed.IsCancellationRequested && Interlocked.Read(ref lastActivity) > asked) { }
+            }
+        }
         catch (OperationCanceledException) when (closed.IsCancellationRequested) { }
         catch { if (closed.IsCancellationRequested) return; CloseReason = "SFTP只读保活无响应或通道不可用，已停止此文件通道；SSH其他能力保留。"; try { Dispose(); } catch { } }
     }
+    long lastActivity = long.MinValue / 2;
+    /// <summary>A transfer on this channel has just got something from the server.</summary>
+    internal void TouchActivity() => Interlocked.Exchange(ref lastActivity, Environment.TickCount64);
+    /// <summary>The server has answered something on this channel within this time, also what nobody waits for any more.</summary>
+    internal bool AnsweredWithin(TimeSpan time) => Environment.TickCount64 - Client.LastAnswer <= time.TotalMilliseconds;
     public string? CloseReason { get; private set; }
     readonly object directoryGate = new(); readonly HashSet<string> explicitDirectories = new(StringComparer.Ordinal); string? probeDirectory;
     public bool HasWorkingDirectory => IsAvailable && !string.IsNullOrEmpty(Client.WorkingDirectory);
@@ -345,7 +365,21 @@ public sealed class SftpLease : IRemoteFileSource
     public CancellationToken Closed => closed.Token;
     public bool IsAvailable => Volatile.Read(ref disposed) == 0 && Client.IsConnected;
     int disposed;
-    public void Dispose() { if (Interlocked.Exchange(ref disposed, 1) == 0) { closed.Cancel(); ownerClosed.Dispose(); try { Client.Dispose(); } finally { lease.Dispose(); } } }
+    bool TryBeginDispose()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return false;
+        closed.Cancel();
+        ownerClosed.Dispose();
+        return true;
+    }
+    void ReleaseClient() { try { Client.Dispose(); } finally { lease.Dispose(); } }
+    public void Dispose() { if (TryBeginDispose()) ReleaseClient(); }
+    internal void DisposeInBackground()
+    {
+        if (!TryBeginDispose()) return;
+        var work = Task.Run(ReleaseClient, CancellationToken.None);
+        _ = work.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
     // First vertical slice refuses overwrite. Uploads use exclusive creation;
     // downloads never truncate an existing local destination.
     public async Task UploadNewAsync(Stream input, string remote, CancellationToken ct)

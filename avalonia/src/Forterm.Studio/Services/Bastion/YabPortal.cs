@@ -328,7 +328,7 @@ public sealed class YabPortal : IBastionPortal
         return Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
     }
 
-    static async Task<string> ReadErrorSnippetAsync(HttpResponseMessage response, CancellationToken ct)
+    internal static async Task<string> ReadErrorSnippetAsync(HttpResponseMessage response, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         try
@@ -352,7 +352,7 @@ public sealed class YabPortal : IBastionPortal
         }
     }
 
-    static string ExtractHttpReason(string snippet)
+    internal static string ExtractHttpReason(string snippet)
     {
         if (string.IsNullOrWhiteSpace(snippet)) return "";
         if (snippet.Length > MaxErrorBytes) snippet = snippet[..MaxErrorBytes];
@@ -744,7 +744,7 @@ public sealed class YabPortal : IBastionPortal
         };
     }
 
-    static string RawId(JsonElement e, string name)
+    internal static string RawId(JsonElement e, string name)
     {
         if (e.ValueKind != JsonValueKind.Object || !e.TryGetProperty(name, out var v)) return "";
         string raw = v.ValueKind switch
@@ -759,7 +759,7 @@ public sealed class YabPortal : IBastionPortal
     static object JsonId(string id) =>
         (id == "0" || id.Length > 0 && id[0] != '0') && long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out long n) ? n : id;
 
-    static string Text(JsonElement e, string name) =>
+    internal static string Text(JsonElement e, string name) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v)
             ? v.ValueKind switch
             {
@@ -779,7 +779,7 @@ public sealed class YabPortal : IBastionPortal
         return code != int.MinValue ? $"错误码 {code.ToString(CultureInfo.InvariantCulture)}" : "堡垒机没有说明原因";
     }
 
-    static string Short(string text)
+    internal static string Short(string text)
     {
         var kept = new StringBuilder();
         foreach (char c in text)

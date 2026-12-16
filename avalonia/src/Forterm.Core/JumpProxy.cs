@@ -24,7 +24,7 @@ internal sealed class JumpProxy : IForwardedPort
             Socket? socket = null; bool accepted = false;
             try
             {
-                socket = await listener.AcceptSocketAsync(lifetime.Token); active = socket; using var stream = new NetworkStream(socket, false); using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token); timeout.CancelAfter(TimeSpan.FromSeconds(5));
+                socket = await listener.AcceptSocketAsync(lifetime.Token); active = socket; Hasten(socket); using var stream = new NetworkStream(socket, false); using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token); timeout.CancelAfter(TimeSpan.FromSeconds(5));
                 if (!await Authenticate(stream, timeout.Token)) { socket.Dispose(); active = null; continue; }
                 await RequireTarget(stream, timeout.Token); accepted = true; Interlocked.Exchange(ref forwarding, 1); listener.Stop();
                 // The established bridge lives until this transport is disposed, not until
@@ -36,6 +36,15 @@ internal sealed class JumpProxy : IForwardedPort
             catch (Exception e) { if (accepted) Failure = e.Message; try { socket?.Send(new byte[] { 5, 2, 0, 1, 0, 0, 0, 0, 0, 0 }); } catch { } if (Volatile.Read(ref forwarding) != 0) return; }
             finally { socket?.Dispose(); active = null; }
         }
+    }
+    /// <summary>Everything sent through the jump host passes this loopback socket: small packets do not wait for more, and
+    /// its buffers hold enough that neither side stops for the other. Only ever raised; what the system refuses stays.</summary>
+    static void Hasten(Socket socket)
+    {
+        const int size = 1024 * 1024;
+        try { socket.NoDelay = true; } catch (SocketException) { }
+        try { if (socket.SendBufferSize < size) socket.SendBufferSize = size; } catch (SocketException) { }
+        try { if (socket.ReceiveBufferSize < size) socket.ReceiveBufferSize = size; } catch (SocketException) { }
     }
     async Task<bool> Authenticate(Stream stream, CancellationToken ct)
     {

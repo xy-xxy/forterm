@@ -41,6 +41,7 @@ namespace Renci.SshNet.Sftp
         public uint ProtocolVersion { get; private set; }
 
         private long _requestId;
+        private long _lastAnswer;
 
         /// <summary>
         /// Gets the next request id for sftp session.
@@ -716,6 +717,67 @@ namespace Renci.SshNet.Sftp
             }
 
             return WaitOnHandleAsync(tcs, OperationTimeout, cancellationToken);
+        }
+
+        /// <inheritdoc/>
+        public async Task<Task> QueueWriteAsync(byte[] handle, ulong serverOffset, ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            using var buffer = new SftpWriteRequestBuffer(handle, serverOffset, data.Span, usePool: true);
+            buffer.RequestId = NextRequestId;
+
+            var request = new SftpWriteRequest(ProtocolVersion,
+                                               buffer,
+                                               response =>
+                                               {
+                                                   if (response.StatusCode == StatusCode.Ok)
+                                                   {
+                                                       _ = answer.TrySetResult(true);
+                                                   }
+                                                   else if (answer.TrySetException(GetSftpException(response)))
+                                                   {
+                                                       // Nobody may be waiting for it any more.
+                                                       _ = answer.Task.Exception;
+                                                   }
+                                               });
+
+            lock (_requests)
+            {
+                _requests.Add(request.RequestId, request);
+            }
+
+            try
+            {
+                var message = request.GetBytes();
+                await SendDataAsync(message.Array, message.Offset, message.Count, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Nothing of it was sent, or the subsystem has ended: there will be no answer.
+                lock (_requests)
+                {
+                    _ = _requests.Remove(request.RequestId);
+                }
+
+                throw;
+            }
+
+            return AnswerAsync(answer.Task, cancellationToken);
+        }
+
+        private async Task AnswerAsync(Task answer, CancellationToken cancellationToken)
+        {
+            var first = await Task.WhenAny(answer, WhenOver()).WaitAsync(cancellationToken).ConfigureAwait(false);
+            await first.ConfigureAwait(false);
+        }
+
+        /// <inheritdoc/>
+        public long LastAnswer
+        {
+            get { return Interlocked.Read(ref _lastAnswer); }
         }
 
         /// <inheritdoc/>
@@ -1738,6 +1800,8 @@ namespace Renci.SshNet.Sftp
 
         private void HandleResponse(SftpResponse response)
         {
+            Interlocked.Exchange(ref _lastAnswer, Environment.TickCount64);
+
             SftpRequest request;
             lock (_requests)
             {

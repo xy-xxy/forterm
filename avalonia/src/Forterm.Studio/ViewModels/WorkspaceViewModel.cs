@@ -363,9 +363,24 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
         set
         {
             // A row that only says something ("空目录") stands for the directory it is in.
-            if (value is { IsPlaceholder: true }) { Rest(value.Parent?.Path); return; }
+            if (value is { IsPlaceholder: true })
+            {
+                if (!ReferenceEquals(restingPlaceholder, value)) LeavePlaceholder();
+                restingPlaceholder = value;
+                Rest(value.Parent?.Path);
+                return;
+            }
             Choose(value, null);
         }
+    }
+    /// <summary>The row of that kind the user went to. The tree marks it, for the keys are there; while it is not on screen
+    /// nobody but this takes the mark away again, and it would choose itself as soon as it is.</summary>
+    FileNodeViewModel? restingPlaceholder;
+    void LeavePlaceholder()
+    {
+        var left = restingPlaceholder;
+        restingPlaceholder = null;
+        if (left != null) left.IsSelected = false;
     }
     /// <summary>The directory the user is in although no row is selected: the selected one is gone, or only said
     /// something.</summary>
@@ -373,6 +388,7 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
     void Rest(string? directory) => Choose(null, directory == rootPath ? null : directory);
     void Choose(FileNodeViewModel? node, string? rest)
     {
+        if (node != null || rest != restingPlaceholder?.Parent?.Path) LeavePlaceholder();
         var old = selectedNode;
         if (ReferenceEquals(old, node) && rest == resting) return;
         (selectedNode, resting) = (node, rest);

@@ -222,6 +222,7 @@
                 <Style Selector="TreeViewItem" x:DataType="vm:FileNodeViewModel">
                   <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}"/>
                   <Setter Property="IsSelected" Value="{Binding IsSelected, Mode=TwoWay}"/>
+                  <Setter Property="Classes.placeholder" Value="{Binding IsPlaceholder}"/>
                 </Style>
               </TreeView.Styles>
               <TreeView.ContextMenu>
@@ -270,13 +271,14 @@
               </TreeView.ContextMenu>
               <TreeView.ItemTemplate>
                 <TreeDataTemplate DataType="vm:FileNodeViewModel" ItemsSource="{Binding Children}">
-                  <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto" Height="24" ToolTip.Tip="{Binding Tip}" ToolTip.ShowDelay="700">
+                  <!-- 4 (PART_LayoutRoot) + 6 (TreeIndent) + 4 (LeftSplitter) = 14 clears the file column and splitter; VerticalOffset=0 overrides ToolTip's 20px pointer-below default. -->
+                  <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto" Height="24" Background="Transparent" ToolTip.Tip="{Binding Tip}" ToolTip.ShowDelay="700" ToolTip.Placement="Right" ToolTip.HorizontalOffset="14" ToolTip.VerticalOffset="0">
                     <Panel Margin="0,0,6,0">
                       <c:StrokeIcon Data="{StaticResource Icon.FolderFill}" Filled="True" Brush="{DynamicResource St.Folder}" IsVisible="{Binding IsDirectory}" Width="15" Height="15" VerticalAlignment="Center"/>
                       <c:StrokeIcon Data="{StaticResource Icon.File}" IsVisible="{Binding IsFile}" Width="15" Height="15" Thickness="1.6" VerticalAlignment="Center"/>
                     </Panel>
                     <TextBlock Grid.Column="1" Text="{Binding Name}" VerticalAlignment="Center" Classes.dim="{Binding IsPlaceholder}"/>
-                    <c:StrokeIcon Grid.Column="2" Data="{StaticResource Icon.Link}" IsVisible="{Binding IsLink}" Width="11" Height="11" Margin="6,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center" ToolTip.Tip="符号链接（不跟随）"/>
+                    <c:StrokeIcon Grid.Column="2" Data="{StaticResource Icon.Link}" IsVisible="{Binding IsLink}" Width="11" Height="11" Margin="6,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center" ToolTip.Tip="符号链接（不跟随）" ToolTip.Placement="Right" ToolTip.HorizontalOffset="8" ToolTip.VerticalOffset="0"/>
                     <TextBlock Grid.Column="3" Classes="file-size" Text="{Binding SizeText}"/>
                     <TextBlock Grid.Column="4" Classes="file-time" Text="{Binding TimeText}"/>
                   </Grid>

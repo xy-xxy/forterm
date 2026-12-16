@@ -1,6 +1,8 @@
 ﻿using System;
 using System.Net.Sockets;
+using System.Runtime.ExceptionServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 using Microsoft.Extensions.Logging;
 
@@ -17,8 +19,12 @@ namespace Renci.SshNet.Channels
     {
         private readonly Lock _serverWindowSizeLock = new Lock();
         private readonly Lock _messagingLock = new Lock();
-        private readonly Lock _sendDataLock = new Lock();
         private readonly Lock _localWindowLock = new Lock();
+
+        // Forterm: one sender at a time, so that what one sends is never mixed with another's, also while it waits for
+        // the window without a thread (a lock cannot be held across that). Never disposed: there is nothing to free, and
+        // a sender may still be leaving it.
+        private readonly SemaphoreSlim _sendDataGate = new SemaphoreSlim(1, 1);
         private readonly ISession _session;
         private readonly ILogger _logger;
         private EventWaitHandle _channelClosedWaitHandle = new ManualResetEvent(initialState: false);
@@ -30,6 +36,14 @@ namespace Renci.SshNet.Channels
         private uint _initialWindowSize;
         private bool _windowByReader;
         private uint _consumed;
+
+        // Forterm: completed when the window has grown, or when the channel or its connection has ended (guarded by
+        // _serverWindowSizeLock; null while nobody waits).
+        private TaskCompletionSource _windowWaiter;
+        private volatile Exception _sessionError;
+
+        // How long a cancelled sender still waits to finish a message of which a part is with the server.
+        private const int PartialMessageGrace = 1000;
 
         /// <summary>
         /// Holds a value indicating whether the SSH_MSG_CHANNEL_CLOSE has been sent to the remote party.
@@ -344,8 +358,15 @@ namespace Renci.SshNet.Channels
                 return;
             }
 
-            lock (_sendDataLock)
+            _sendDataGate.Wait();
+            try
             {
+                // It may have been closed while this was waiting for its turn.
+                if (!IsOpen)
+                {
+                    return;
+                }
+
                 var totalBytesToSend = size;
                 int sizeOfCurrentMessage;
                 while ((sizeOfCurrentMessage = GetDataLengthThatCanBeSentInMessage(totalBytesToSend)) > 0)
@@ -360,6 +381,153 @@ namespace Renci.SshNet.Channels
                     offset += sizeOfCurrentMessage;
                 }
             }
+            finally
+            {
+                _ = _sendDataGate.Release();
+            }
+        }
+
+        // Forterm: as SendData, but nothing waits on a thread while the server's window is used up, and a channel that
+        // has ended is an error. The wait for the window has no limit of its own: the caller's token is the limit.
+        // Cancelled before the first byte, nothing is sent. Cancelled later, the rest still goes out if the server takes
+        // it soon; if not, the channel ends, because whatever came next on it would be taken for the rest.
+        public async Task SendDataAsync(byte[] data, int offset, int size, CancellationToken cancellationToken)
+        {
+            await _sendDataGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+            var sent = 0;
+            try
+            {
+                long? givesUpAt = null;
+                while (sent < size)
+                {
+                    if (sent == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
+                    ThrowIfEnded();
+
+                    int length;
+                    Task adjusted = null;
+                    lock (_serverWindowSizeLock)
+                    {
+                        length = (int)Math.Min(Math.Min(RemotePacketSize, RemoteWindowSize), (uint)(size - sent));
+                        if (length > 0)
+                        {
+                            RemoteWindowSize -= (uint)length;
+                        }
+                        else
+                        {
+                            _windowWaiter ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                            adjusted = _windowWaiter.Task;
+                        }
+                    }
+
+                    if (adjusted is null)
+                    {
+                        _session.SendMessage(new ChannelDataMessage(RemoteChannelNumber, data, offset + sent, length));
+                        sent += length;
+                        continue;
+                    }
+
+                    // It may have ended just before there was somebody to wake. A server that has said it will send no
+                    // more will not ask for more either.
+                    ThrowIfEnded();
+                    if (_eofMessageReceived)
+                    {
+                        throw new SshException("The server ended the channel's data before it took all of this.");
+                    }
+
+                    if (sent == 0)
+                    {
+                        await adjusted.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    else if (!cancellationToken.IsCancellationRequested)
+                    {
+                        await adjusted.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    }
+                    else
+                    {
+                        givesUpAt ??= Environment.TickCount64 + PartialMessageGrace;
+                        var left = givesUpAt.Value - Environment.TickCount64;
+                        if (left <= 0)
+                        {
+                            throw new SshOperationTimeoutException("The server took only a part of a message that was cancelled.");
+                        }
+
+                        await adjusted.WaitAsync(TimeSpan.FromMilliseconds(left)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    }
+                }
+            }
+            catch (Exception ex) when (sent > 0)
+            {
+                EndAfterPartOfMessage(ex);
+                throw;
+            }
+            finally
+            {
+                _ = _sendDataGate.Release();
+            }
+        }
+
+        private void ThrowIfEnded()
+        {
+            if (_sessionError is { } error)
+            {
+                ExceptionDispatchInfo.Capture(error).Throw();
+            }
+
+            if (!IsConnected)
+            {
+                throw new SshConnectionException("Client not connected.");
+            }
+
+            if (!IsOpen || _closeMessageSent || _closeMessageReceived || _eofMessageSent)
+            {
+                throw new SshException("Channel was closed.");
+            }
+        }
+
+        // The server is told (its answer is not waited for), nothing is sent on this channel any more, and everybody who
+        // waits for something on it hears why.
+        private void EndAfterPartOfMessage(Exception cause)
+        {
+            if (!IsOpen)
+            {
+                return;
+            }
+
+            // Close holds this while it waits for the server; then it is being closed already.
+            if (_messagingLock.TryEnter())
+            {
+                try
+                {
+                    if (!_closeMessageSent && IsConnected && TrySendMessage(new ChannelCloseMessage(RemoteChannelNumber)))
+                    {
+                        _closeMessageSent = true;
+                    }
+                }
+                finally
+                {
+                    _messagingLock.Exit();
+                }
+            }
+
+            IsOpen = false;
+            OnChannelException(cause);
+        }
+
+        private void WakeSender()
+        {
+            TaskCompletionSource waiter;
+            lock (_serverWindowSizeLock)
+            {
+                waiter = _windowWaiter;
+                _windowWaiter = null;
+            }
+
+            _ = waiter?.TrySetResult();
         }
 
         // Forterm: sends as much of the data as the server's window allows just now (at most a packet), and never
@@ -372,7 +540,9 @@ namespace Renci.SshNet.Channels
                 return -1;
             }
 
-            lock (_sendDataLock)
+            // Not long: whoever sends on a channel used like this never waits for the window.
+            _sendDataGate.Wait();
+            try
             {
                 uint length;
                 lock (_serverWindowSizeLock)
@@ -395,6 +565,10 @@ namespace Renci.SshNet.Channels
                 _session.SendMessage(new ChannelDataMessage(RemoteChannelNumber, data, offset, (int)length));
                 return (int)length;
             }
+            finally
+            {
+                _ = _sendDataGate.Release();
+            }
         }
 
         /// <summary>
@@ -409,6 +583,7 @@ namespace Renci.SshNet.Channels
             }
 
             _ = _channelServerWindowAdjustWaitHandle.Set();
+            WakeSender();
         }
 
         /// <summary>
@@ -443,6 +618,7 @@ namespace Renci.SshNet.Channels
         protected virtual void OnEof()
         {
             _eofMessageReceived = true;
+            WakeSender();
 
             EndOfData?.Invoke(this, new ChannelEventArgs(LocalChannelNumber));
         }
@@ -453,6 +629,7 @@ namespace Renci.SshNet.Channels
         protected virtual void OnClose()
         {
             _closeMessageReceived = true;
+            WakeSender();
 
             // Signal that SSH_MSG_CHANNEL_CLOSE message was received from server.
             // We need to signal this before invoking Close() as it may very well
@@ -595,6 +772,7 @@ namespace Renci.SshNet.Channels
                     if (TrySendMessage(new ChannelCloseMessage(RemoteChannelNumber)))
                     {
                         _closeMessageSent = true;
+                        WakeSender();
 
                         // only wait for the channel to be closed by the server if we didn't send a
                         // SSH_MSG_CHANNEL_CLOSE as response to a SSH_MSG_CHANNEL_CLOSE sent by the
@@ -612,6 +790,7 @@ namespace Renci.SshNet.Channels
                     // mark sure the channel is marked closed before we raise the Closed event
                     // this also ensures don't raise the Closed event more than once
                     IsOpen = false;
+                    WakeSender();
 
                     if (_closeMessageReceived)
                     {
@@ -633,6 +812,7 @@ namespace Renci.SshNet.Channels
         private void Session_Disconnected(object sender, EventArgs e)
         {
             IsOpen = false;
+            WakeSender();
 
             try
             {
@@ -660,6 +840,9 @@ namespace Renci.SshNet.Channels
 
         private void Session_ErrorOccurred(object sender, ExceptionEventArgs e)
         {
+            _sessionError = e.Exception;
+            WakeSender();
+
             try
             {
                 OnErrorOccurred(e.Exception);

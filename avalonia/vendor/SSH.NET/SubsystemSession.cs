@@ -38,6 +38,9 @@ namespace Renci.SshNet
         private uint? _exitStatus;
         private volatile bool _endSeen;
         private bool _isDisposed;
+        // Forterm: see WhenOver.
+        private readonly Lock _overLock = new Lock();
+        private TaskCompletionSource<object> _over;
 
         /// <summary>Forterm: <see cref="ConnectionInfo.SubsystemEndsWaits"/> of this connection, as it was at connect.</summary>
         protected bool EndsWaits { get; private set; }
@@ -131,6 +134,11 @@ namespace Renci.SshNet
             _ = _channelEndedWaitHandle.Reset();
             _exitStatus = null;
             _endSeen = false;
+            lock (_overLock)
+            {
+                _over = null;
+            }
+
             lock (_errorOutput)
             {
                 _errorOutput.SetLength(0);
@@ -217,6 +225,58 @@ namespace Renci.SshNet
             EnsureSessionIsOpen();
 
             _channel.SendData(data, offset, count);
+        }
+
+        /// <summary>
+        /// Forterm: sends one message to the subsystem; no thread is held while the server's window is used up.
+        /// </summary>
+        /// <param name="data">The data to be sent.</param>
+        /// <param name="offset">The zero-based byte offset in <paramref name="data"/> at which to begin sending bytes.</param>
+        /// <param name="count">The number of bytes to send.</param>
+        /// <param name="cancellationToken">The token to monitor for cancellation requests.</param>
+        /// <returns>
+        /// A task that completes once all of it is sent. When it fails, either nothing was sent or the subsystem has ended.
+        /// </returns>
+        protected async Task SendDataAsync(byte[] data, int offset, int count, CancellationToken cancellationToken)
+        {
+            ObjectDisposedException.ThrowIf(_isDisposed, this);
+
+            if (_channel is not { IsOpen: true } channel)
+            {
+                throw new InvalidOperationException("The session is not open.");
+            }
+
+            try
+            {
+                await channel.SendDataAsync(data, offset, count, cancellationToken).ConfigureAwait(false);
+            }
+            catch (SshException) when (_endSeen)
+            {
+                throw Ended();
+            }
+        }
+
+        /// <summary>
+        /// Forterm: a task that never succeeds and fails when the subsystem will not answer any more, for whatever reason
+        /// <see cref="WaitOnHandleAsync{T}"/> would give. Any number of queued requests share it, where each would otherwise
+        /// register four wait handles of its own.
+        /// </summary>
+        protected Task WhenOver()
+        {
+            lock (_overLock)
+            {
+                if (_over is null)
+                {
+                    _over = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _ = WaitOnHandleAsync(_over, Timeout.Infinite, CancellationToken.None)
+                        .ContinueWith(static over => _ = over.Exception,
+                                      CancellationToken.None,
+                                      TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                                      TaskScheduler.Default);
+                }
+
+                return _over.Task;
+            }
         }
 
         /// <summary>
@@ -552,6 +612,15 @@ namespace Renci.SshNet
             if (disposing)
             {
                 Disconnect();
+
+                lock (_overLock)
+                {
+                    _over ??= new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    if (_over.TrySetException(new SshException("Channel was closed.")))
+                    {
+                        _ = _over.Task.Exception;
+                    }
+                }
 
                 var errorOccurredWaitHandle = _errorOccurredWaitHandle;
                 if (errorOccurredWaitHandle != null)

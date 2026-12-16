@@ -1,0 +1,44 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="using:Forterm.Studio.Views.Dialogs"
+        xmlns:c="using:Forterm.Studio.Controls"
+        x:Class="Forterm.Studio.Views.Dialogs.CaptchaDialog"
+        x:DataType="d:CaptchaDialogModel"
+        Title="图形验证码" Width="400" SizeToContent="Height" CanResize="False"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        WindowDecorations="BorderOnly"
+        Background="{DynamicResource St.Dialog}">
+  <DockPanel>
+    <Grid Name="Header" DockPanel.Dock="Top" Height="40" Background="Transparent" ColumnDefinitions="40,*,40">
+      <TextBlock Grid.Column="1" Text="图形验证码" HorizontalAlignment="Center" VerticalAlignment="Center" Classes="title" FontSize="13"/>
+      <Button Grid.Column="2" Classes="flat" Name="CloseButton" HorizontalAlignment="Center" AutomationProperties.Name="取消">
+        <c:StrokeIcon Data="{StaticResource Icon.Close}" Width="13" Height="13"/>
+      </Button>
+    </Grid>
+    <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="16,4,16,16">
+      <Button Classes="secondary" Name="CancelButton" Content="取消"/>
+      <Button Classes="primary" Name="OkButton" Content="确定" IsDefault="True" IsEnabled="{Binding CanConfirm}"/>
+    </StackPanel>
+    <Border Margin="16,0,16,12" Padding="14" Background="{DynamicResource St.DialogSection}" CornerRadius="6">
+      <StackPanel Spacing="10">
+        <StackPanel Orientation="Horizontal" Spacing="8">
+          <c:StrokeIcon Data="{StaticResource Icon.Lock}" Brush="{DynamicResource St.Accent}"/>
+          <TextBlock Text="{Binding Context}" VerticalAlignment="Center" Classes="dim" TextTrimming="CharacterEllipsis" MaxWidth="310"/>
+        </StackPanel>
+        <Grid ColumnDefinitions="*,Auto">
+          <!-- White as on the portal's page: the picture is drawn for it. -->
+          <Border Background="White" CornerRadius="4" Height="64" Padding="6" Margin="0,0,8,0">
+            <Image Name="Picture" Source="{Binding Picture}" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center" RenderOptions.BitmapInterpolationMode="HighQuality" AutomationProperties.Name="图形验证码图片"/>
+          </Border>
+          <Button Grid.Column="1" Classes="secondary" Name="AnotherButton" Content="换一张" VerticalAlignment="Center" IsEnabled="{Binding CanRefresh}" AutomationProperties.Name="换一张"/>
+        </Grid>
+        <TextBlock Name="Notice" Text="{Binding Notice}" IsVisible="{Binding HasNotice}" TextWrapping="Wrap" Foreground="{DynamicResource St.Danger}" FontSize="12.5"/>
+        <StackPanel Spacing="5">
+          <TextBlock Text="请输入图片里的验证码" FontSize="12.5"/>
+          <TextBox Name="Typed" Text="{Binding Typed, Mode=TwoWay}" MaxLength="32" AutomationProperties.Name="图形验证码"/>
+        </StackPanel>
+        <TextBlock Text="看不清可以换一张。验证码由你本人输入，程序不识别图片。" Classes="dim" FontSize="11.5" TextWrapping="Wrap"/>
+      </StackPanel>
+    </Border>
+  </DockPanel>
+</Window>

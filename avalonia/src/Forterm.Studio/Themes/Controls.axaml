@@ -7,6 +7,9 @@
     <Setter Property="Foreground" Value="{DynamicResource St.Text}"/>
     <Setter Property="FontSize" Value="13"/>
   </Style>
+  <Style Selector="ToolTip">
+    <Setter Property="IsHitTestVisible" Value="False"/>
+  </Style>
   <Style Selector="TextBlock.dim"><Setter Property="Foreground" Value="{DynamicResource St.TextDim}"/></Style>
   <Style Selector="TextBlock.title"><Setter Property="FontSize" Value="14"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource St.TextStrong}"/></Style>
 
@@ -150,6 +153,13 @@
   </Style>
   <Style Selector="TreeView.files TreeViewItem:selected">
     <Setter Property="Foreground" Value="{DynamicResource St.OnAccent}"/>
+  </Style>
+  <!-- "空目录", "加载中…": the keys may be there, but it is not something that is chosen. -->
+  <Style Selector="TreeView.files TreeViewItem.placeholder:selected /template/ Border#PART_LayoutRoot">
+    <Setter Property="Background" Value="{DynamicResource St.Hover}"/>
+  </Style>
+  <Style Selector="TreeView.files TreeViewItem.placeholder:selected">
+    <Setter Property="Foreground" Value="{DynamicResource St.TextDim}"/>
   </Style>
 
   <Style Selector="Button.status-chip">

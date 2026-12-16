@@ -116,7 +116,7 @@ public sealed class BastionLoginsViewModel : ObservableObject
         store.Upsert(latest with
         {
             Logins = latest.Logins.Where(l => l.Id != login.Id).ToList(),
-            Choices = latest.Choices.Where(c => c.Value != key).ToDictionary(c => c.Key, c => c.Value),
+            Choices = latest.Choices.Where(c => c.Value != key && !c.Value.StartsWith(key + ":", StringComparison.Ordinal)).ToDictionary(c => c.Key, c => c.Value),
         });
         if (editingId == login.Id) IsEditing = false;
         Reload();

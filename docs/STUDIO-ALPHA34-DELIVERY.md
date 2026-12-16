@@ -150,11 +150,10 @@
 
 - Windows 目录版：`avalonia/artifacts/studio-0.4.0-alpha.34-win-x64/`
 - Mac 目录版：`avalonia/artifacts/studio-0.4.0-alpha.34-osx-arm64/`
-- 当前交付状态：**单实例窗口唤醒、监控栏系统信息/CPU 架构徽标与 SFTP 滑窗并发上传/`O(1)` 毫秒级校验/堡垒机防卡死三项功能均已经独立代码审查闭环（Approved），本地三端发布包已重新编译刷新并完成全套校验，本机 `/Applications/Forterm Studio.app` 已同步更新；尚未提交、推送、运行 Windows CI 或发布 GitHub Release（待用户确认授权）**。
+- 当前交付状态：**12-08 已与 alpha.32、alpha.33 一并提交推送（`9a0133b`），Windows CI（run `48048037216`）第一次运行即全部通过（耗时 20m5s，Studio 测试 883 项通过、45 项跳过、0 项失败，四入口、隐藏启动、NSIS 安装/升级/卸载及三组 Windows 真实窗口唤醒检查全部通过），已发行为 GitHub 预发行版 `studio-v0.4.0-alpha.34`（https://github.com/xy-xxy/forterm/releases/tag/studio-v0.4.0-alpha.34）**。
 - 按保留规则，在本版全部产物校验通过后，已清理由本地未发行版本 `0.4.0-alpha.33` 产生的旧构建目录、旧无头截图、旧原生测试输出及 `release/Forterm-Studio-0.4.0-alpha.33-*` 文件；`release/` 下 Electron `0.1.7` 全部产物与 `docs/STUDIO-ALPHA32-DELIVERY.md`、`docs/STUDIO-ALPHA33-DELIVERY.md` 完好保留。
 
 ## 未做 / 未验证
 
-- **尚未提交推送、尚未运行本版的 Windows CI（含 Windows 真窗口 `SW_MINIMIZE` / `SW_MAXIMIZE → SW_MINIMIZE` 唤醒自动化检查），尚未发布 GitHub Release**。
-- **尚未在用户 Windows 实机（含 RDP 远程桌面会话）与真实门户上复测**：本版 Windows `AllowSetForegroundWindow` / `GetNamedPipeServerProcessId` / `ShowWindow(SW_RESTORE)` / `RaiseWin32Window` 及退出码 4 `MessageBoxW` 路径已完成交叉编译、跨平台路由/几何无头单测与代码审查验证，待 Windows CI 与 Windows 实机验证。
+- **已在 Windows CI 虚拟机上验证通过（run `48048037216`），尚未在用户 Windows 10/11 实机（含 RDP 远程桌面会话）与真实门户上复测**。
 - alpha.32、alpha.33 及更早版本列出的其余未做与未验证事项仍在：云安宝 `HTTP 400` 修复与深信服无租户 `is_no_pass` 预设账号目标凭据联动均待连接真实门户验证；安装包与 DMG 无正式开发者签名。

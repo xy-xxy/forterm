@@ -356,6 +356,26 @@ namespace Renci.SshNet.Sftp
         Task RequestWriteAsync(byte[] handle, ulong serverOffset, byte[] data, int offset, int length, CancellationToken cancellationToken);
 
         /// <summary>
+        /// Forterm: sends a <c>SSH_FXP_WRITE</c> request and does not wait for its answer, so that one caller can keep
+        /// several under way; they reach the server in the order of the calls.
+        /// </summary>
+        /// <param name="handle">The handle.</param>
+        /// <param name="serverOffset">The the zero-based offset (in bytes) relative to the beginning of the file that the write must start at.</param>
+        /// <param name="data">The data to write. It is copied: the caller may use it again once the request is sent.</param>
+        /// <param name="cancellationToken">The token to monitor for cancellation requests.</param>
+        /// <returns>
+        /// A task that completes once the request is sent. Its result completes with the server's answer, fails when the
+        /// subsystem ends, and is cancelled by <paramref name="cancellationToken"/>; it has no time limit of its own,
+        /// because with a lot under way on a slow line the last answer takes long although nothing is wrong.
+        /// </returns>
+        Task<Task> QueueWriteAsync(byte[] handle, ulong serverOffset, ReadOnlyMemory<byte> data, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Forterm: gets when the server last answered a request (<see cref="Environment.TickCount64"/>; 0 when it has not).
+        /// </summary>
+        long LastAnswer { get; }
+
+        /// <summary>
         /// Performs a <c>SSH_FXP_CLOSE</c> request.
         /// </summary>
         /// <param name="handle">The handle.</param>

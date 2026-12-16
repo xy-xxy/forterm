@@ -47,9 +47,7 @@ namespace Renci.SshNet.Connection
             {
                 SocketAbstraction.Connect(socket, endPoint, timeout);
 
-                const int socketBufferSize = 10 * Session.MaximumSshPacketSize;
-                socket.SendBufferSize = socketBufferSize;
-                socket.ReceiveBufferSize = socketBufferSize;
+                RaiseSocketBuffers(socket);
                 return socket;
             }
             catch (Exception)
@@ -77,15 +75,46 @@ namespace Renci.SshNet.Connection
             {
                 await SocketAbstraction.ConnectAsync(socket, endPoint, cancellationToken).ConfigureAwait(false);
 
-                const int socketBufferSize = 2 * Session.MaximumSshPacketSize;
-                socket.SendBufferSize = socketBufferSize;
-                socket.ReceiveBufferSize = socketBufferSize;
+                RaiseSocketBuffers(socket);
                 return socket;
             }
             catch (Exception)
             {
                 socket.Dispose();
                 throw;
+            }
+        }
+
+        // Forterm: a connection can have no more under way than these buffers hold; upstream's 134 KiB held uploads over
+        // a long line to a fraction of what it carries. They are only ever raised. On Windows the receive buffer is left
+        // alone: setting it, to whatever size, turns off the system's own tuning of the receive window.
+        private static void RaiseSocketBuffers(Socket socket)
+        {
+            Raise(static s => s.SendBufferSize, static (s, size) => s.SendBufferSize = size);
+
+            if (!OperatingSystem.IsWindows())
+            {
+                Raise(static s => s.ReceiveBufferSize, static (s, size) => s.ReceiveBufferSize = size);
+            }
+
+            void Raise(Func<Socket, int> current, Action<Socket, int> set)
+            {
+                foreach (var size in (ReadOnlySpan<int>)[4 * 1024 * 1024, 1024 * 1024])
+                {
+                    try
+                    {
+                        if (current(socket) < size)
+                        {
+                            set(socket, size);
+                        }
+
+                        return;
+                    }
+                    catch (SocketException)
+                    {
+                        // More than this system allows: the next smaller size, or what it gave by itself.
+                    }
+                }
             }
         }
 
