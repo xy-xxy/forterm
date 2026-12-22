@@ -46,6 +46,33 @@ public sealed partial class SafeTransfers
         catch (SftpException e) { throw new IOException(isDirectory ? "目录不为空或服务器拒绝删除" : "服务器明确拒绝删除，未重试", e); }
         catch (Exception e) { try { directory.Source.Dispose(); } catch { } throw new CommitUncertainException("删除回执未确认，原文件通道已停止；请核对路径", e); }
     }
+    /// <summary>Additive (Studio rename): renames one node within its directory, verified by its lstat metadata instead of a
+    /// content hash, so no file content is read whatever the size. The parent is re-checked component by component, the
+    /// node's lstat must satisfy <paramref name="verify"/>, and nothing may have the new name (lstat: a dangling link counts,
+    /// which some servers would replace). Nothing is followed: a link is renamed itself. The rename never replaces.</summary>
+    internal async Task RenameNodeByMetadataAsync(RemoteDirectoryBinding directory, string name, string newName, Func<RemoteNodeStat, string?> verify, IProgress<TransferProgress> progress, CancellationToken ct)
+    {
+        await CheckDirectory(directory, ct); string parent = directory.Path.TrimEnd('/') + "/", path = parent + Name(name), target = parent + Name(newName);
+        // As for a delete: the read-only keepalive must not probe a directory that is about to lose its name.
+        directory.Source.VerifiedDirectory(directory.Path);
+        if (path == target) throw new IOException("新名称已存在或等于源，未改名");
+        var stamp = await Stat(directory.Source, path, ct) ?? throw new IOException("节点不存在，未改名");
+        if (verify(new(stamp is { Directory: true, Link: false }, stamp.Link, stamp.Regular && !stamp.Link, stamp.Length, stamp.Modified)) is { } refused) throw new IOException(refused);
+        if (await Stat(directory.Source, target, ct) != null) throw new IOException("新名称已存在或等于源，未改名");
+        ct.ThrowIfCancellationRequested(); Available(directory); progress.Report(new(0, null, "提交中"));
+        using var commit = new CancellationTokenSource(options.MetadataTimeout);
+        try { await directory.Source.Client.RenameRawAsync(path, target, false, commit.Token); }
+        catch (SftpException e) { throw new IOException("服务器明确拒绝改名，未覆盖目标", e); }
+        catch (Exception e) { try { directory.Source.Dispose(); } catch { } throw new CommitUncertainException("改名回执未确认，原文件通道已停止；请核对两个路径", e); }
+    }
+    /// <summary>Additive (Studio "新建文件"): an empty file under a name nothing has yet (lstat; what has it is not read),
+    /// through the same temporary file and commit as an upload.</summary>
+    internal async Task CreateEmptyFileAsync(RemoteDirectoryBinding directory, string name, IProgress<TransferProgress> progress, CancellationToken ct)
+    {
+        await CheckDirectory(directory, ct); string path = directory.Path.TrimEnd('/') + "/" + Name(name);
+        if (await Stat(directory.Source, path, ct) != null) throw new IOException("目标已存在，未覆盖");
+        await UploadContentAsync(directory, new(path, null, null), 0, null, false, _ => Task.FromResult(Stream.Null), _ => Task.CompletedTask, progress, ct);
+    }
     public async Task RemoveNodeAsync(RemoteDirectoryBinding directory, RemoteFileVersion expected, IProgress<TransferProgress> progress, CancellationToken ct)
     {
         if (expected.Stamp is not { Directory: true, Link: false }) { await RemoveVerifiedAsync(directory, expected, progress, ct); return; }

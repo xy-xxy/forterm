@@ -18,7 +18,7 @@ keypath=os.path.join(root.name,'synthetic-user-key.pem')
 os.mkdir(os.path.join(root.name,'a'));os.mkdir(os.path.join(root.name,'b'))
 if algorithm=='ed25519':open(keypath,'wb').write(encoded)
 else:userkey.write_private_key_file(keypath,password='synthetic-phrase' if os.getenv('FIXTURE_KEY_ENCRYPTED')=='1' else None)
-counts={'connections':0,'auth':0,'passwordRequests':0,'keyChecks':0,'openModes':[],'shells':0,'sftp':0,'forwarded':0,'globals':0,'lstats':0,'resizes':[],'resizesDetailed':[],'ptyRequests':[],'frameMarkers':{},'input':[],'sudoPrompts':0,'sudoPasswordBytes':0,'execs':0,'commands':[],'lists':[],'env':[],'negotiated':[],'opens':[],'ptyModes':[],'incomplete':0,'mkdirModes':[],'sftpReads':0,'sftpReadBytes':0,'sftpReadOpens':0,'sftpWrites':0,'sftpWriteBytes':0,'sftpFileCloses':0,'maxInFlightWrites':0,'hungOps':[],'sftpOutOfOrderWrites':0,'sftpMaxBacklog':0}
+counts={'connections':0,'auth':0,'passwordRequests':0,'keyChecks':0,'openModes':[],'shells':0,'sftp':0,'forwarded':0,'globals':0,'lstats':0,'resizes':[],'resizesDetailed':[],'ptyRequests':[],'frameMarkers':{},'input':[],'sudoPrompts':0,'sudoPasswordBytes':0,'execs':0,'commands':[],'lists':[],'env':[],'negotiated':[],'opens':[],'ptyModes':[],'incomplete':0,'mkdirModes':[],'sftpReads':0,'sftpReadBytes':0,'sftpReadOpens':0,'sftpWrites':0,'sftpWriteBytes':0,'sftpFileCloses':0,'renames':0,'maxInFlightWrites':0,'hungOps':[],'sftpOutOfOrderWrites':0,'sftpMaxBacklog':0}
 in_flight_writes=0
 # FIXTURE_WRITE_PACE_MS (or the command 'pace <ms>'): how long each write keeps the file channel busy, so that everything the
 # client has sent waits in line, as behind a slow disk or line (FIXTURE_WRITE_DELAY_MS answers late but side by side). The
@@ -348,7 +348,7 @@ class FixtureSFTPServer(paramiko.SFTPServer):
   else:self._send_status(request,files)
  def _process(self,kind,request,msg):
   global in_flight_writes
-  from paramiko.sftp import CMD_REALPATH,CMD_MKDIR,CMD_READ,CMD_WRITE,CMD_CLOSE
+  from paramiko.sftp import CMD_REALPATH,CMD_MKDIR,CMD_READ,CMD_WRITE,CMD_CLOSE,CMD_RENAME
   if kind==CMD_READ:
    with lock:counts['sftpReads']+=1
   elif kind==CMD_WRITE:
@@ -403,6 +403,10 @@ class FixtureSFTPServer(paramiko.SFTPServer):
    self.sock.close();return
   # FIXTURE_MKDIR_HANGUP=1: the file channel ends at "新建目录", without an answer (as a server that cannot take it).
   if kind==CMD_MKDIR and os.getenv('FIXTURE_MKDIR_HANGUP')=='1':self.sock.close();return
+  # FIXTURE_RENAME_HANGUP=1: the same at a rename (the standard one: "重命名", or an upload's commit to a new name).
+  if kind==CMD_RENAME:
+   with lock:counts['renames']+=1
+   if os.getenv('FIXTURE_RENAME_HANGUP')=='1':self.sock.close();return
   # FIXTURE_NO_FSTAT=1: attributes by handle (FSTAT, FSETSTAT) fail with the plain "failure" a bastion's SFTP gave (counted
   # in handleStats); =written: only for a handle something was written to (FSTAT answered at open, refused after the
   # content, where alpha.15 failed). Every such question is counted in handleAsks.
@@ -635,6 +639,13 @@ for line in sys.stdin:
   file=os.path.join(root.name,'real-file');open(file,'wb').write(b'synthetic')
   os.symlink(directory,os.path.join(root.name,'a','nested-link'));os.symlink(directory,os.path.join(root.name,'link-dir'));os.symlink(file,os.path.join(root.name,'link-file'))
   print(json.dumps({'linksReady':True}),flush=True)
+ if line.startswith('symlink '):
+  # symlink <name in the same directory> <path under the root>: relative, also to nothing; kind <path>: what is there, unfollowed.
+  _,to,rel=line.rstrip('\n').split(' ',2);dst=os.path.join(root.name,rel);os.symlink(to,dst,target_is_directory=os.path.isdir(os.path.join(os.path.dirname(dst),to)));print(json.dumps({'linked':rel}),flush=True)
+ if line.startswith('remove '):os.unlink(os.path.join(root.name,line[7:].rstrip('\n')));print(json.dumps({'removed':True}),flush=True)
+ if line.startswith('kind '):
+  path=os.path.join(root.name,line[5:].rstrip('\n'))
+  print(json.dumps({'kind':'link' if os.path.islink(path) else 'dir' if os.path.isdir(path) else 'file' if os.path.isfile(path) else 'none','target':os.readlink(path).replace('\\','/') if os.path.islink(path) else ''}),flush=True)
  if line.strip()=='fill-real-dir':
   open(os.path.join(root.name,'real-dir','inside.txt'),'wb').write(b'inside')
   print(json.dumps({'filled':True}),flush=True)

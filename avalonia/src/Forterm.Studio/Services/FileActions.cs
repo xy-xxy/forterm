@@ -479,27 +479,40 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
         Enqueue(TransferKind.Operation, name + " · 新建目录", parent, (_, ct) => MkdirCoreAsync(parent, name, ct), parent);
     }
 
-    /// <summary>Empty file, created exclusively: an existing name is never replaced.</summary>
+    /// <summary>Empty file, created exclusively: an existing name is never replaced, nor read.</summary>
     public void CreateFile(string parent, string name)
     {
         name = ValidName(name);
         Enqueue(TransferKind.Operation, name + " · 新建文件", parent, async (progress, ct) =>
         {
-            var directory = await ops.DirectoryAsync(source, parent, ct);
-            await ops.WriteNewAsync(directory, name, ReadOnlyMemory<byte>.Empty, progress, ct);
+            try
+            {
+                var directory = await ops.DirectoryAsync(source, parent, ct);
+                await ops.CreateEmptyFileAsync(directory, name, progress, ct);
+            }
+            catch (OperationCanceledException e) when (!ct.IsCancellationRequested) { throw new IOException("新建文件未完成（超时或连接已停止）：" + e.Message, e); }
         }, parent);
     }
 
+    /// <summary>Checked by type and size, never by content: a file of any size is renamed at once. A link is renamed itself
+    /// (FTP refuses links). What already has the new name is neither read nor replaced.</summary>
     public void Rename(FileNodeViewModel node, string newName)
     {
         newName = ValidName(newName);
         if (newName == node.Name) return;
-        Enqueue(TransferKind.Operation, node.Name + " → " + newName, node.ParentPath, async (_, ct) =>
+        if (Ftp != null && node.IsLink) throw new NotSupportedException("FTP 不重命名链接；请在服务器上处理");
+        // The row as the user saw it: the tree may be refreshed before the serial queue comes to this.
+        string parent = node.ParentPath, name = node.Name;
+        var expect = Expect(node.Path, directory: node.IsDirectory && !node.IsLink, link: node.IsLink, regular: node.IsRegular, size: node.IsRegular ? node.Size : null, "在排队后已变化（类型或大小不同），未改名；请核对后重试");
+        Enqueue(TransferKind.Operation, name + " → " + newName, parent, async (progress, ct) =>
         {
-            var directory = await ops.DirectoryAsync(source, node.ParentPath, ct);
-            var file = await ops.CaptureNodeAsync(directory, node.Name, ct);
-            await ops.RenameAsync(file, newName, ct);
-        }, node.ParentPath);
+            try
+            {
+                var directory = await ops.DirectoryAsync(source, parent, ct);
+                await ops.RenameNodeByMetadataAsync(directory, name, newName, expect, progress, ct);
+            }
+            catch (OperationCanceledException e) when (!ct.IsCancellationRequested) { throw new IOException("重命名未完成（超时或连接已停止）：" + e.Message, e); }
+        }, parent);
     }
 
     /// <summary>Files and links: one confirmed removal. Directories: planned post-order removal
@@ -643,9 +656,9 @@ public sealed class FileActions(IRemoteFileSource source, TransferQueue queue, I
     /// <summary>Type (no-follow, link or not) and, for regular files, size must still match what was
     /// listed when the user confirmed. The listing has no modification time, so a same-size
     /// replacement of a regular file is not detected; content is never read for a delete.</summary>
-    static Func<RemoteNodeStat, string?> Expect(string path, bool directory, bool link, bool regular, long? size) => now =>
+    static Func<RemoteNodeStat, string?> Expect(string path, bool directory, bool link, bool regular, long? size, string refusal = "在确认后已变化（类型或大小不同），未删除它") => now =>
         now.Directory != directory || now.Link != link || now.Regular != regular || size is { } expected && now.Length != expected
-            ? $"{path} 在确认后已变化（类型或大小不同），未删除它" : null;
+            ? $"{path} {refusal}" : null;
 
     public static string Octal(uint mode) => Convert.ToString(mode & 511u, 8).PadLeft(3, '0');
 

@@ -33,6 +33,8 @@ public sealed partial class StudioTerminalControl : TerminalControl
         AllowWindowOps = false;
         BufferSize = Appearance.Current.Scrollback;
         CopyFilter = PasteGuard.Copied;
+        // A blinking cursor stays lit while it moves, or it could not be followed.
+        SteadyCursorOnMove = true;
         // "会话记录" writes its file from the reader, not from the UI thread.
         OutputReceivedOnReadTask = true;
         Options = new TerminalOptions

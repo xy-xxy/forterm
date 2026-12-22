@@ -47,7 +47,7 @@
     "TerminalView.cs",
     "Themes/Generic.axaml"
   ],
-  "patchSHA256": "a9a77b7c02efa7822fbe8ade112c77a77ac58e3d74eb33219db60bbb795f39f0",
+  "patchSHA256": "9250a1c48fa17b789d06fbfcd5aed07d4d5cca82ea6a5150f7cf792645a1147d",
   "sourceArchiveSHA256": "54978b48bb2445cbd020567bf7825096ef83ce001557d499bea4010e643af9ff",
   "addedFiles": [
     "TerminalView.Forterm.cs"

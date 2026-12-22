@@ -2253,6 +2253,7 @@ namespace Iciclecreek.Terminal
                     _cursorBlinkTimer.Stop();
                     _cursorBlinkOn = true;  // Reset to visible when blinking stops
                 }
+                HoldCursor();
             }
             else if (change.Property == OutputReceivedOnReadTaskProperty)
             {
@@ -2514,6 +2515,7 @@ namespace Iciclecreek.Terminal
             if (CursorBlink && IsFocused)
             {
                 _cursorBlinkOn = !_cursorBlinkOn;
+                BlinkCursor();
 
                 // Over the VIEWPORT, not over buffer rows 0..Rows.
                 //
@@ -2830,7 +2832,10 @@ namespace Iciclecreek.Terminal
                 // and without it a user who scrolled up types blind. Past the bare modifiers for the same
                 // reason the selection-clear below skips them: pressing Ctrl on its own is not typing.
                 if (!IsModifierKey(e.Key))
+                {
                     FollowTail();
+                    HoldCursor();
+                }
 
                 // Shift + navigation extends a selection in the buffer rather than sending the modified
                 // cursor sequence (ESC[1;2C and friends), which no interactive shell binds — zsh just
@@ -3282,6 +3287,8 @@ namespace Iciclecreek.Terminal
                 base.OnTextInput(e);
                 return;
             }
+
+            HoldCursor();
 
             // In Win32 input mode ordinary keys are already reported as records from KeyDown, so
             // sending their text again here would double every keystroke -- which is what the blanket

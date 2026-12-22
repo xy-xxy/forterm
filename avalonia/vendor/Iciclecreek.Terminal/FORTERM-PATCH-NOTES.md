@@ -32,3 +32,12 @@ Additions live in TerminalView.Forterm.cs, with forwarding members on TerminalCo
 - `GhostDrawn`: whether the last frame drew `GhostText` (at least its first character); false again as soon as it changes. The host takes a suggestion only when it was drawn. Setting `GhostText` or `GhostBrush` invalidates at once (`InvalidateVisual`), not through the render throttle: it happens on the UI thread and seldom.
 - `CursorCell()`: the cursor's cell in the view's coordinates, gutter included (the arithmetic of the IME rectangle), or null when it is scrolled off; the host places its own list of suggestions under it.
 - `TerminalView.Render.cs` calls `RenderGhostText` after `RenderPreeditText`; the only change to that file. `FORTERM.patch` has a section for it now, and `FORTERM-UPSTREAM.json` lists it and the new patch's SHA-256 (the recorded one had not followed the alpha.10 patch).
+
+## Studio 0.4.0-alpha.37 (steady-cursor-v20)
+
+- `SteadyCursorOnMove`: a blinking cursor stays lit from the moment it is somewhere else (`CaretPosition`: column or absolute row), or a key other than a bare modifier or text is typed into the view, until it has stood still for a whole `CursorBlinkRate`; then it blinks as before. False by default: upstream's behaviour (and Forterm.Desktop's), where the cursor goes dark at every other tick wherever it is. A plain property like the other additions, forwarded by `TerminalControl` and set again on a new template; not a styled one, so `Themes/Generic.axaml` is unchanged.
+- The cursor has a phase of its own (`_cursorDark`). `_cursorBlinkOn` is still flipped by every tick and goes on driving blinking text (SGR 5), which neither freezes nor changes its rhythm while the cursor moves.
+- The timer is never restarted. A tick inside the period after the last move leaves the cursor lit, so the first dark half begins one to two periods after it, with a tick.
+- Where the cursor is is looked at only on the UI thread: when a frame is drawn (`RenderCursor`, behind the render throttle) and when the timer ticks. The reader does nothing for it: no message, lock or timer per chunk of output.
+- A cursor the program hides (DECTCEM) is not seen to move; shown again elsewhere, it is lit. Without the focus, or with `CursorBlink` off, it is always drawn, as before.
+- Changed upstream lines: the test in `RenderCursor` (`TerminalView.Render.cs`), and one call each in `OnCursorBlinkTick`, the `CursorBlink` branch of `OnPropertyChanged`, `OnKeyDown` and `OnTextInput` (`TerminalView.cs`) and `OnGotFocus` (`TerminalView.Input.cs`).

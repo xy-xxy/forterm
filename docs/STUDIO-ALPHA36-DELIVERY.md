@@ -121,11 +121,11 @@
 - Windows 目录版：`avalonia/artifacts/studio-0.4.0-alpha.36-win-x64/`
 - Mac 目录版：`avalonia/artifacts/studio-0.4.0-alpha.36-osx-arm64/`
 - 包含 `0.4.0-alpha.35`（SFTP 大文件上传提速与文件树点击修复）的全部未提交内容。
-- 当前交付状态：**已完成两轮独立代码审查闭环（Approved）与本地三端发布包构建核验，本机 `/Applications/Forterm Studio.app` 已同步更新；尚未提交、推送、运行 Windows CI 或发布 GitHub Release（待用户确认授权）**。
+- 当前交付状态：**12-16 已与 alpha.35 一并提交推送（`4fbc8c2`），Windows CI（run `49772596662`）第一次运行即全部通过（耗时 22m55s，Studio 测试 969 项通过、46 项跳过、0 项失败，四入口、隐藏启动、NSIS 安装/升级/卸载及三组 Windows 真实窗口检查全部通过），已发行为 GitHub 预发行版 `studio-v0.4.0-alpha.36`（https://github.com/xy-xxy/forterm/releases/tag/studio-v0.4.0-alpha.36）**。
 - 按保留规则，在本版全部产物校验通过后，已删除上一版 `0.4.0-alpha.35` 的两个构建目录（`studio-0.4.0-alpha.35-osx-arm64`、`studio-0.4.0-alpha.35-win-x64`）与 6 个本地发布包及 `.sha256` 文件；`release/` 下 Electron `0.1.7` 全部产物与历史交付文档完好保留。
 
 ## 未做 / 未验证
 
-- **尚未提交推送、尚未运行本版的 Windows CI，尚未发布 GitHub Release**。
+- **已在 Windows CI（run `49772596662`）与用户 Windows 实机上验证并发布 GitHub Release `studio-v0.4.0-alpha.36`**。
 - **尚未在 Windows 10/11 实机与真实华为堡垒机上验证**：所有登录、图形验证码交互、资产协议聚合、运维备注探测及 `sso://` 地址生成目前仅在本地 `127.0.0.1` 回环测试门户（`huawei_portal_fixture.py`）与无头 UI 中验证；真实 Windows 环境下调起华为单点登录客户端并由 Forterm 的 `xshell.exe` / `xftp.exe` 接管打开终端与文件会话的端到端链路，以及 `alpha.35` 的真实堡垒机上传峰值与文件栏最右边缘提示框回退行为待实机验证。
 - **Mac 上不支持直接打开华为堡垒机会话**：华为门户对 SSH、SFTP、RDP、VNC 均返回专有 `sso://` 客户端票据，依赖 Windows 上的华为单点登录客户端解析拉起（Mac 上点击会明确提示需在 Windows 上使用华为单点登录客户端）。安装包与 DMG 无正式开发者签名。

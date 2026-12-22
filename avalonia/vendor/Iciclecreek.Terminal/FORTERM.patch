@@ -1,6 +1,6 @@
 --- a/TerminalControl.cs
 +++ b/TerminalControl.cs
-@@ -18,7 +18,48 @@
+@@ -18,8 +18,58 @@
          private TerminalView? _terminalView;
          private ScrollBar? _scrollBar;
          private string? _currentDirectory;
@@ -39,6 +39,15 @@
 +            get => _copyFilter;
 +            set { _copyFilter = value; if (_terminalView != null) _terminalView.CopyFilter = value; }
 +        }
++
++        private bool _steadyCursorOnMove;
+ 
++        /// <inheritdoc cref="TerminalView.SteadyCursorOnMove"/>
++        public bool SteadyCursorOnMove
++        {
++            get => _steadyCursorOnMove;
++            set { _steadyCursorOnMove = value; if (_terminalView != null) _terminalView.SteadyCursorOnMove = value; }
++        }
  
 +        /// <inheritdoc cref="TerminalView.HighlightProvider"/>
 +        public Func<string, System.Collections.Generic.IReadOnlyList<TextHighlight>>? HighlightProvider
@@ -46,17 +55,18 @@
 +            get => _highlightProvider;
 +            set { _highlightProvider = value; if (_terminalView != null) _terminalView.HighlightProvider = value; }
 +        }
- 
++
          public static readonly StyledProperty<TextDecorationLocation?> TextDecorationsProperty =
              AvaloniaProperty.Register<TerminalControl, TextDecorationLocation?>(
-@@ -682,7 +723,22 @@
+                 nameof(TextDecorations),
+@@ -682,6 +732,21 @@
  
          /// <inheritdoc cref="TerminalView.SearchCurrentIndex"/>
          public int SearchCurrentIndex => _terminalView?.SearchCurrentIndex ?? -1;
 +
 +        /// <inheritdoc cref="TerminalView.OutputWritten"/>
 +        public long OutputWritten => _terminalView?.OutputWritten ?? 0;
- 
++
 +        /// <inheritdoc cref="TerminalView.ReadCursorLine"/>
 +        public TerminalCursorLine? ReadCursorLine() => _terminalView?.ReadCursorLine();
 +
@@ -68,11 +78,10 @@
 +
 +        /// <inheritdoc cref="TerminalView.RefreshSearch"/>
 +        public int RefreshSearch() => _terminalView?.RefreshSearch() ?? 0;
-+
+ 
          /// <inheritdoc cref="TerminalView.SearchTruncated"/>
          public bool SearchTruncated => _terminalView?.SearchTruncated ?? false;
- 
-@@ -866,6 +922,10 @@
+@@ -866,6 +931,11 @@
              if (_terminalView != null)
              {
                  _terminalView.Options = Options ?? new XTerm.Options.TerminalOptions();
@@ -80,12 +89,13 @@
 +                _terminalView.PasteSender = _pasteSender;
 +                _terminalView.CopyFilter = _copyFilter;
 +                _terminalView.HighlightProvider = _highlightProvider;
++                _terminalView.SteadyCursorOnMove = _steadyCursorOnMove;
                  _terminalView.PropertyChanged += OnTerminalViewPropertyChanged;
                  _terminalView.ProcessExited += OnTerminalViewProcessExited;
                  _terminalView.WritingMessage += OnTerminalViewWritingMessage;
 --- /dev/null
 +++ b/TerminalView.Forterm.cs
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,397 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Text;
@@ -311,6 +321,78 @@
 +            await SendToPtyAsync(deletion + reviewed);
 +        }
 +
++        private bool _steadyCursorOnMove;
++        // The cursor's own half of the blink, apart from _cursorBlinkOn, which blinking text (SGR 5) goes on
++        // following. UI thread only: Render, the blink timer, keys and focus.
++        private bool _cursorDark;
++        private (int Column, int AbsoluteRow) _cursorSeenAt;
++        private long _cursorMovedAt;
++
++        /// <summary>
++        /// Keeps a blinking cursor lit while it moves: from the moment it is somewhere else, or a key is typed, until it
++        /// has stood still for a whole <see cref="CursorBlinkRate"/>. Then it blinks as before. Blinking text (SGR 5)
++        /// keeps its own rhythm. False by default: the cursor goes dark at every other tick, wherever it is.
++        /// </summary>
++        /// <remarks>
++        /// Where the cursor is is looked at when a frame is drawn and when the blink timer ticks, never by the reader:
++        /// output costs nothing more, however much of it there is, and the timer is never restarted.
++        /// </remarks>
++        public bool SteadyCursorOnMove
++        {
++            get => _steadyCursorOnMove;
++            set
++            {
++                if (_steadyCursorOnMove == value)
++                    return;
++                _steadyCursorOnMove = value;
++                _cursorDark = false;
++                InvalidateVisual();
++            }
++        }
++
++        /// <summary>Whether the frame being drawn shows the cursor, as far as blinking goes.</summary>
++        private bool IsCursorLit()
++        {
++            if (!_steadyCursorOnMove)
++                return _cursorBlinkOn;
++            WatchCursor();
++            // Without the focus, or with blinking off, nothing ticks: always lit.
++            return !_cursorDark || !CursorBlink || !IsFocused;
++        }
++
++        /// <summary>The blink timer's tick, for the cursor.</summary>
++        private void BlinkCursor()
++        {
++            if (!_steadyCursorOnMove)
++                return;
++            // One the program hides is not seen to move; where it is shown again counts then.
++            if (_terminal.CursorVisible)
++                WatchCursor();
++            _cursorDark = !_cursorDark && System.Diagnostics.Stopwatch.GetElapsedTime(_cursorMovedAt) >= _cursorBlinkTimer.Interval;
++        }
++
++        private void WatchCursor()
++        {
++            var at = CaretPosition;
++            if (at == _cursorSeenAt)
++                return;
++            _cursorSeenAt = at;
++            _cursorMovedAt = System.Diagnostics.Stopwatch.GetTimestamp();
++            _cursorDark = false;
++        }
++
++        /// <summary>Lights the cursor for something the user did, before any answer to it moves the cursor.</summary>
++        private void HoldCursor()
++        {
++            if (!_steadyCursorOnMove)
++                return;
++            _cursorMovedAt = System.Diagnostics.Stopwatch.GetTimestamp();
++            if (!_cursorDark)
++                return;
++            _cursorDark = false;
++            RequestPaint();
++        }
++
 +        private string? _ghostText;
 +        private IBrush? _ghostBrush;
 +
@@ -413,20 +495,19 @@
 +}
 --- a/TerminalView.Input.cs
 +++ b/TerminalView.Input.cs
-@@ -77,7 +77,13 @@
- 
-             var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+@@ -79,6 +79,12 @@
              if (clipboard == null)
-+                return;
-+
+                 return;
+ 
 +            if (PasteFilter is { } filter)
 +            {
 +                await PasteFilteredAsync(await clipboard.TryGetTextAsync(), filter);
-                 return;
++                return;
 +            }
- 
++
              // Bracketed paste MIME: with mode 5522 set the paste is ANNOUNCED — the emulator
              // emits the notification triple and the application fetches the formats it wants
+             // with the token, so nothing is typed into the stream and nothing is bracketed
 @@ -192,6 +198,8 @@
                  return false;
  
@@ -436,6 +517,14 @@
              if (!string.IsNullOrEmpty(text))
              {
                  // Normalize line endings for the current platform
+@@ -570,6 +578,7 @@
+ 
+             // Reset blink state to visible when focused
+             _cursorBlinkOn = true;
++            HoldCursor();
+             if (CursorBlink)
+             {
+                 _cursorBlinkTimer.Start();
 --- a/TerminalView.Pty.cs
 +++ b/TerminalView.Pty.cs
 @@ -148,8 +148,11 @@
@@ -555,6 +644,16 @@
              }
              catch (Exception ex)
              {
+@@ -2343,7 +2346,8 @@
+                 return;
+ 
+             // Only show cursor if in "on" phase of blink cycle (or not blinking)
+-            if (!_cursorBlinkOn)
++            // Forterm: a cursor that moves may stay lit (SteadyCursorOnMove, TerminalView.Forterm.cs).
++            if (!IsCursorLit())
+                 return;
+ 
+             var (cursorX, absoluteCursorY) = CaretPosition;
 --- a/TerminalView.Viewport.cs
 +++ b/TerminalView.Viewport.cs
 @@ -151,8 +151,14 @@
@@ -638,7 +737,15 @@
                  SetCurrentValue(OptionsProperty, _terminal.Options);
                  return;
              }
-@@ -2257,7 +2268,7 @@
+@@ -2242,6 +2253,7 @@
+                     _cursorBlinkTimer.Stop();
+                     _cursorBlinkOn = true;  // Reset to visible when blinking stops
+                 }
++                HoldCursor();
+             }
+             else if (change.Property == OutputReceivedOnReadTaskProperty)
+             {
+@@ -2257,7 +2269,7 @@
  
          private async void OnLoaded(object? sender, RoutedEventArgs e)
          {
@@ -647,7 +754,7 @@
              {
                  await LaunchProcess();
              }
-@@ -2336,6 +2347,7 @@
+@@ -2336,6 +2348,7 @@
                  return;
  
              _disposed = true;
@@ -655,7 +762,35 @@
  
              // The uploads go HERE and not on visual detach: detachment happens during ordinary
              // initialisation and reparenting, both followed by more painting. A frame still in flight
-@@ -3672,59 +3684,36 @@
+@@ -2502,6 +2515,7 @@
+             if (CursorBlink && IsFocused)
+             {
+                 _cursorBlinkOn = !_cursorBlinkOn;
++                BlinkCursor();
+ 
+                 // Over the VIEWPORT, not over buffer rows 0..Rows.
+                 //
+@@ -2818,7 +2832,10 @@
+                 // and without it a user who scrolled up types blind. Past the bare modifiers for the same
+                 // reason the selection-clear below skips them: pressing Ctrl on its own is not typing.
+                 if (!IsModifierKey(e.Key))
++                {
+                     FollowTail();
++                    HoldCursor();
++                }
+ 
+                 // Shift + navigation extends a selection in the buffer rather than sending the modified
+                 // cursor sequence (ESC[1;2C and friends), which no interactive shell binds — zsh just
+@@ -3270,6 +3287,8 @@
+                 base.OnTextInput(e);
+                 return;
+             }
++
++            HoldCursor();
+ 
+             // In Win32 input mode ordinary keys are already reported as records from KeyDown, so
+             // sending their text again here would double every keystroke -- which is what the blanket
+@@ -3672,59 +3691,36 @@
              InvalidateVisual();
          }
  
@@ -740,7 +875,7 @@
          }
  
  
-@@ -3786,6 +3775,8 @@
+@@ -3786,6 +3782,8 @@
              // cache stores finished draw calls, and the blocks are deliberately NOT drawn here.
              hasSizedRuns = line.HasSizedRuns;
  
@@ -749,7 +884,7 @@
              for (int x = 0; x < _terminal.Cols;)
              {
                  if (x >= line.Length)
-@@ -3805,6 +3796,7 @@
+@@ -3805,6 +3803,7 @@
                  int[]? blocks = null;
                  bool fallbackRun = false;
                  var runHasBackdrop = CoveredByBackdrop(painted, x, x + Math.Max(1, cell.Width));
@@ -757,7 +892,7 @@
  
                  // Cells under a Sixel are drawn like any others, as xterm draws them: the picture goes
                  // over them, so an opaque pixel hides the cell and one left unset under background
-@@ -3877,6 +3869,7 @@
+@@ -3877,6 +3876,7 @@
                              // coverage changes so suppressing that fill affects only columns with a
                              // negative-z picture behind them, not every same-style cell beside it.
                              || CoveredByBackdrop(painted, x, x + 1) != runHasBackdrop
@@ -765,7 +900,7 @@
                              || (hasSizedRuns && line.TryGetSizedRunAt(x, out _))
                              || IsBlockCell(currentCell) != blockRun
                              || (!blockRun && x > runStartX && (fallbackRun || NeedsFallback(currentCell, primaryMap))))
-@@ -3930,6 +3923,8 @@
+@@ -3930,6 +3930,8 @@
  
                  var background = cell.GetBackgroundBrush(_palette, this.Background);
                  var foreground = cell.GetForegroundBrush(_palette, this.Foreground, _boldIsBright);

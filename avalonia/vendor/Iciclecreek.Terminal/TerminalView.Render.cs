@@ -2346,7 +2346,8 @@ namespace Iciclecreek.Terminal
                 return;
 
             // Only show cursor if in "on" phase of blink cycle (or not blinking)
-            if (!_cursorBlinkOn)
+            // Forterm: a cursor that moves may stay lit (SteadyCursorOnMove, TerminalView.Forterm.cs).
+            if (!IsCursorLit())
                 return;
 
             var (cursorX, absoluteCursorY) = CaretPosition;

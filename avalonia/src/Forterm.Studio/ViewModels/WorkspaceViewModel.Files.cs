@@ -265,7 +265,7 @@ public sealed partial class WorkspaceViewModel
         if (string.IsNullOrWhiteSpace(name) || name.Trim() == node.Name) return;
         if (rootOn) { await RootDoAsync(root => { root.Rename(node, name); FileNotice = "重命名已排队（root）；同名的已存在时不改"; return Task.CompletedTask; }); return; }
         actions!.Rename(node, name);
-        FileNotice = "重命名已排队；提交前会核对原版本";
+        FileNotice = "重命名已排队；执行前会核对类型和大小，同名的已存在时不改";
     }
 
     async Task DeleteAsync()

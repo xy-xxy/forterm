@@ -28,6 +28,8 @@ public sealed class RemoteFileOperations
 {
     public const int MaxCopyBytes = 16 * 1024 * 1024;
     readonly SafeTransfers safe = new();
+    /// <summary>For the additions only Studio calls and that write: they check what they wrote as Studio's uploads do.</summary>
+    readonly SafeTransfers studio = new(TransferPolicy.StudioDefault);
     sealed record SftpBound(RemoteDirectoryBinding Directory, RemoteFileVersion File);
     sealed record FtpBound(FtpDirectory Directory, FtpVersion File);
     public async Task<RemoteDirectorySnapshot> DirectoryAsync(IRemoteFileSource source, string path, CancellationToken ct)
@@ -118,6 +120,26 @@ public sealed class RemoteFileOperations
         using var reservation = await FileReservations.AcquireAsync(new[] { directory.Source }, ct);
         if (directory.Binding is RemoteDirectoryBinding sftp) { await safe.RemoveNodeByMetadataAsync(sftp, name, verify, progress, ct); return; }
         if (directory.Binding is FtpDirectory ftp) { await ftp.Source.RemoveNodeByMetadataAsync(ftp, name, verify, progress, ct); return; }
+        throw new NotSupportedException("来源协议未支持");
+    }
+    /// <summary>Additive: renames <paramref name="name"/> in <paramref name="directory"/> to <paramref name="newName"/> after its
+    /// no-follow metadata passes <paramref name="verify"/> (null = proceed, otherwise the refusal message). Unlike
+    /// <see cref="RenameAsync"/> it never reads file content, neither of the node nor of what already has the new name (which
+    /// is refused). On SFTP a link is renamed itself, whatever it points to; FTP refuses links.</summary>
+    public async Task RenameNodeByMetadataAsync(RemoteDirectorySnapshot directory, string name, string newName, Func<RemoteNodeStat, string?> verify, IProgress<TransferProgress> progress, CancellationToken ct)
+    {
+        using var reservation = await FileReservations.AcquireAsync(new[] { directory.Source }, ct);
+        if (directory.Binding is RemoteDirectoryBinding sftp) { await safe.RenameNodeByMetadataAsync(sftp, name, newName, verify, progress, ct); return; }
+        if (directory.Binding is FtpDirectory ftp) { await ftp.Source.RenameNodeByMetadataAsync(ftp, name, newName, verify, progress, ct); return; }
+        throw new NotSupportedException("来源协议未支持");
+    }
+    /// <summary>Additive: a new empty file. Unlike <see cref="WriteNewAsync"/> it does not read what already has the name
+    /// before it refuses.</summary>
+    public async Task CreateEmptyFileAsync(RemoteDirectorySnapshot directory, string name, IProgress<TransferProgress> progress, CancellationToken ct)
+    {
+        using var reservation = await FileReservations.AcquireAsync(new[] { directory.Source }, ct);
+        if (directory.Binding is RemoteDirectoryBinding sftp) { await studio.CreateEmptyFileAsync(sftp, name, progress, ct); return; }
+        if (directory.Binding is FtpDirectory ftp) { await ftp.Source.CreateEmptyFileAsync(ftp, name, progress, ct); return; }
         throw new NotSupportedException("来源协议未支持");
     }
     public async Task RenameAsync(RemoteFileSnapshot file, string name, CancellationToken ct)

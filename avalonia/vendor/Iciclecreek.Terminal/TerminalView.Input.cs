@@ -578,6 +578,7 @@ namespace Iciclecreek.Terminal
 
             // Reset blink state to visible when focused
             _cursorBlinkOn = true;
+            HoldCursor();
             if (CursorBlink)
             {
                 _cursorBlinkTimer.Start();

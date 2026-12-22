@@ -223,6 +223,78 @@ namespace Iciclecreek.Terminal
             await SendToPtyAsync(deletion + reviewed);
         }
 
+        private bool _steadyCursorOnMove;
+        // The cursor's own half of the blink, apart from _cursorBlinkOn, which blinking text (SGR 5) goes on
+        // following. UI thread only: Render, the blink timer, keys and focus.
+        private bool _cursorDark;
+        private (int Column, int AbsoluteRow) _cursorSeenAt;
+        private long _cursorMovedAt;
+
+        /// <summary>
+        /// Keeps a blinking cursor lit while it moves: from the moment it is somewhere else, or a key is typed, until it
+        /// has stood still for a whole <see cref="CursorBlinkRate"/>. Then it blinks as before. Blinking text (SGR 5)
+        /// keeps its own rhythm. False by default: the cursor goes dark at every other tick, wherever it is.
+        /// </summary>
+        /// <remarks>
+        /// Where the cursor is is looked at when a frame is drawn and when the blink timer ticks, never by the reader:
+        /// output costs nothing more, however much of it there is, and the timer is never restarted.
+        /// </remarks>
+        public bool SteadyCursorOnMove
+        {
+            get => _steadyCursorOnMove;
+            set
+            {
+                if (_steadyCursorOnMove == value)
+                    return;
+                _steadyCursorOnMove = value;
+                _cursorDark = false;
+                InvalidateVisual();
+            }
+        }
+
+        /// <summary>Whether the frame being drawn shows the cursor, as far as blinking goes.</summary>
+        private bool IsCursorLit()
+        {
+            if (!_steadyCursorOnMove)
+                return _cursorBlinkOn;
+            WatchCursor();
+            // Without the focus, or with blinking off, nothing ticks: always lit.
+            return !_cursorDark || !CursorBlink || !IsFocused;
+        }
+
+        /// <summary>The blink timer's tick, for the cursor.</summary>
+        private void BlinkCursor()
+        {
+            if (!_steadyCursorOnMove)
+                return;
+            // One the program hides is not seen to move; where it is shown again counts then.
+            if (_terminal.CursorVisible)
+                WatchCursor();
+            _cursorDark = !_cursorDark && System.Diagnostics.Stopwatch.GetElapsedTime(_cursorMovedAt) >= _cursorBlinkTimer.Interval;
+        }
+
+        private void WatchCursor()
+        {
+            var at = CaretPosition;
+            if (at == _cursorSeenAt)
+                return;
+            _cursorSeenAt = at;
+            _cursorMovedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            _cursorDark = false;
+        }
+
+        /// <summary>Lights the cursor for something the user did, before any answer to it moves the cursor.</summary>
+        private void HoldCursor()
+        {
+            if (!_steadyCursorOnMove)
+                return;
+            _cursorMovedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (!_cursorDark)
+                return;
+            _cursorDark = false;
+            RequestPaint();
+        }
+
         private string? _ghostText;
         private IBrush? _ghostBrush;
 
