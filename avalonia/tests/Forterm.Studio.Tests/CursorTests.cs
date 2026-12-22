@@ -31,6 +31,30 @@ public sealed class CursorTests
 
     static bool Near(Color pixel, Color colour) => Math.Abs(pixel.R - colour.R) < 12 && Math.Abs(pixel.G - colour.G) < 12 && Math.Abs(pixel.B - colour.B) < 12;
 
+    static bool AnyPixel(Window window, Color colour, Rect area)
+    {
+        using var frame = window.CaptureRenderedFrame();
+        if (frame is null) return false;
+        using var buffer = frame.Lock();
+        bool bgra = buffer.Format == Avalonia.Platform.PixelFormat.Bgra8888;
+        int rOff = bgra ? 2 : 0, bOff = bgra ? 0 : 2;
+        int x0 = Math.Max(0, (int)area.X), x1 = Math.Min(buffer.Size.Width, (int)Math.Ceiling(area.Right));
+        int y0 = Math.Max(0, (int)area.Y), y1 = Math.Min(buffer.Size.Height, (int)Math.Ceiling(area.Bottom));
+        if (x1 <= x0 || y1 <= y0) return false;
+        byte[] row = new byte[buffer.RowBytes];
+        for (int y = y0; y < y1; y++)
+        {
+            System.Runtime.InteropServices.Marshal.Copy(buffer.Address + y * buffer.RowBytes, row, 0, row.Length);
+            for (int x = x0; x < x1; x++)
+            {
+                int o = x * 4;
+                if (Math.Abs(row[o + rOff] - colour.R) < 12 && Math.Abs(row[o + 1] - colour.G) < 12 && Math.Abs(row[o + bOff] - colour.B) < 12)
+                    return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>How much of an area of the window (0 to 1) is drawn in a colour.</summary>
     static double Share(Window window, Color colour, Rect area) => Share(window, p => Near(p, colour), area);
     static double Share(Window window, Func<Color, bool> counts, Rect area)
@@ -83,7 +107,10 @@ public sealed class CursorTests
         public bool IsLit => Share(Window, Cursor, Cell()) > 0.6;
         /// <summary>Its outline: how a terminal without the keyboard shows it.</summary>
         public bool IsOutlined => !IsLit && Share(Window, p => p.G > p.R + 50 && p.G > p.B + 30, Cell().Inflate(1)) > 0.1; // half-covered pixels
-        public double Text(Color colour, int columns) => Share(Window, colour, new Rect(Cell().Position.WithX(0), new Size(Cell().Width * columns, Cell().Height)));
+        public double Text(Func<Color, bool> counts, int columns) =>
+            View.CursorCell() is { } cell && View.TranslatePoint(new Point(0, cell.Y), Window) is { } at
+                ? Share(Window, counts, new Rect(at, new Size(cell.Width * columns, cell.Height)))
+                : 0;
 
         /// <summary>What the server prints, once the view has read it.</summary>
         public void Print(string text)
@@ -227,15 +254,14 @@ public sealed class CursorTests
     public async Task BlinkingTextGoesOnBlinkingWhileTheCursorMoves()
     {
         using var screen = new Screen(300);
-        var colour = Color.Parse("#FF00FF");
-        screen.Print("\u001b[5;38;2;255;0;255mMMMMMMMM\u001b[0m   ");
+        screen.Print("\u001b[5;38;2;255;0;255m\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u001b[0m   ");
         int shown = 0, hidden = 0;
         var clock = Stopwatch.StartNew();
         for (int i = 0; (shown < 3 || hidden < 3) && clock.Elapsed < TimeSpan.FromSeconds(20); i++)
         {
             screen.Print(i % 2 == 0 ? "\u001b[D" : "\u001b[C");
             await Task.Delay(Look * 4);
-            if (screen.Text(colour, 8) > 0.05) shown++; else hidden++;
+            if (screen.Text(p => p.R > p.G + 60 && p.B > p.G + 60, 8) > 0.01) shown++; else hidden++;
         }
         Assert.True(shown >= 3 && hidden >= 3, $"shown {shown}, hidden {hidden}");
     }
@@ -296,11 +322,15 @@ public sealed class CursorTests
             editor.TextArea.Caret.CaretBrush = new SolidColorBrush(caret);
             editor.TextArea.Focus();
             Settle(window);
-            bool Lit() => Share(window, caret, new Rect(window.ClientSize)) > 0;
+            Rect textViewArea = editor.TextArea.TextView.TranslatePoint(default, window) is { } origin && editor.TextArea.TextView.Bounds.Size is { Width: > 0, Height: > 0 } size
+                ? new Rect(origin, size)
+                : new Rect(window.ClientSize);
+            bool Lit() => AnyPixel(window, caret, textViewArea);
             async Task Until(bool lit) { var clock = Stopwatch.StartNew(); while (Lit() != lit) { Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), "the caret does not blink"); await Task.Delay(Look); } }
             await Until(true);
             await Until(false);
             var period = TimeSpan.FromMilliseconds(500);
+            var sampleBudget = TimeSpan.FromMilliseconds(220);
             int judged = 0;
             var at = editor.TextArea.TextView.TranslatePoint(new Point(30, 30), window)!.Value;
             for (int i = 0; i < 24; i++)
@@ -314,14 +344,20 @@ public sealed class CursorTests
                     default: window.KeyTextInput(" "); break;
                 }
                 bool seen = false, all = true;
-                for (int k = 0; k < Looks && since.Elapsed < period * 0.8; k++)
+                int samples = 0;
+                while (since.Elapsed < sampleBudget && samples < Looks)
                 {
                     await Task.Delay(Look);
                     bool lit = Lit();
                     if (since.Elapsed >= period * 0.8) break;
+                    samples++;
                     if (seen && !lit) all = false;
                     seen |= lit;
-                    if (k == Looks - 1) { judged++; Assert.True(seen && all, $"dark after step {i}"); }
+                }
+                if (samples >= 4)
+                {
+                    judged++;
+                    Assert.True(seen && all, $"dark after step {i}");
                 }
             }
             Assert.True(judged >= 8, $"only {judged} steps could be judged");

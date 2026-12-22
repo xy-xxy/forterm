@@ -85,7 +85,11 @@ public sealed class FileWorkspaceRenameTests
         return (said.GetProperty("kind").GetString()!, said.GetProperty("target").GetString()!);
     }
 
-    static string Hash(LoopbackFixture fixture, string path) => fixture.Command("files").GetProperty(path).GetString()!;
+    static string Hash(LoopbackFixture fixture, string path)
+    {
+        var files = fixture.Command("files");
+        return (files.TryGetProperty(path, out var v) ? v : files.GetProperty(path.Replace('/', '\\'))).GetString()!;
+    }
 
     static void NothingRead(LoopbackFixture fixture)
     {
