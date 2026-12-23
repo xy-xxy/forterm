@@ -270,6 +270,7 @@ public sealed class CursorTests
     [AvaloniaFact]
     public async Task AFloodDoesNotHoldUpTheWindow()
     {
+        Appearance.Apply(new StudioPreferences()); // an earlier test may have left the blinking off
         using var fixture = LoopbackFixture.Ssh(new Dictionary<string, string> { ["FIXTURE_POSIX"] = "1" });
         using var h = new StudioHarness();
         var window = new MainWindow { Width = 1240, Height = 720, DataContext = h.Model };
