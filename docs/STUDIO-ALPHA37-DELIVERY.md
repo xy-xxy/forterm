@@ -99,13 +99,12 @@
 
 - Windows 目录版：`avalonia/artifacts/studio-0.4.0-alpha.37-win-x64/`
 - Mac 目录版：`avalonia/artifacts/studio-0.4.0-alpha.37-osx-arm64/`
-- 当前交付状态：**已完成独立代码审查闭环（Approved）与本地三端发布包构建核验，本机 `/Applications/Forterm Studio.app` 已同步更新；尚未提交、推送、运行 Windows CI 或发布 GitHub Release（待用户确认授权）**。
+- 当前交付状态：**已完成独立代码审查闭环（Approved）、本地三端发布包构建核验与本机 `/Applications/Forterm Studio.app` 同步；2026-12-22 已提交推送（`07919dd`、`463d363`），Windows CI（run `51024919618`）执行的 983 项测试 983/983 通过（46 项跳过、0 项失败），并已发布 GitHub 预发行版 `studio-v0.4.0-alpha.37`**。
 - 按保留规则，在本版全部产物校验通过后，已删除上一版 `0.4.0-alpha.36` 的两个本地构建目录（`studio-0.4.0-alpha.36-osx-arm64`、`studio-0.4.0-alpha.36-win-x64`）与 6 个本地发布包及 `.sha256` 文件；`release/` 下 Electron `0.1.7` 全部产物与历史交付文档完好保留。
 
 ## 未做 / 未验证
 
-- **尚未提交、推送，尚未运行本版的 Windows CI，尚未发布 GitHub Release**。
-- 没有在 Windows 实机上运行过本版新包；`ssh_fixture.py` 的符号链接命令已补齐 `target_is_directory` 与路径分隔符规范化，待 Windows CI 验证。
+- 没有在连接真实堡垒机的 Windows 实机上人工验收过本版新包（Windows CI 已通过全部 983 项测试、NSIS 安装器检验与 3 项真窗口入口核验）。
 - 光标常亮行为在无头渲染帧中逐帧校验通过（且本机 Mac 原生真窗口启动核验通过），待真机终端与真实服务器/堡垒机现场体验验证。
 - 已知限制：
   - 列表之后文件大小变了（例如正在写的日志），重命名会被拒绝，刷新后再试即可。
