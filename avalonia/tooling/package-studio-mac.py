@@ -68,7 +68,7 @@ try:
             run('sips', '-z', px * scale, px * scale, work / 'icon.png', '--out', iconset / f'icon_{px}x{px}{suffix}.png')
     run('iconutil', '-c', 'icns', iconset, '-o', contents / 'Resources' / 'Forterm.icns')
 
-    numeric = a.version.split('-')[0] + '.' + a.version.rsplit('.', 1)[1]
+    numeric = a.version.split('-')[0] + '.' + (a.version.rsplit('.', 1)[1] if '-' in a.version else '0')
     with open(contents / 'Info.plist', 'wb') as f:
         plistlib.dump({
             'CFBundleDevelopmentRegion': 'zh_CN', 'CFBundleName': 'Forterm Studio', 'CFBundleDisplayName': 'Forterm Studio',

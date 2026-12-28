@@ -79,7 +79,7 @@
   - **Windows ZIP 与 NSIS 核验**：ZIP 共 290 个文件（0 个 `.pdb`），与 `studio-0.4.0-alpha.38-win-x64` 发布目录加 `licenses/` 逐字节一致；NSIS 安装包（290 个文件，安装大小 `121,941 KB`）经 `makensis` 零警告生成；三个 `0.4.0-alpha.38` 发布包及冻结的 Electron `0.1.7` 发布包（`SHA256SUMS-0.1.7.txt`）均通过 `shasum -a 256 -c` 核验。
   - **DMG 验签与包内新图标核验**：`hdiutil verify` 通过；挂载包 `codesign --verify --deep --strict` 通过；`Contents/Info.plist` 中 `CFBundleShortVersionString` 为 `0.4.0-alpha.38`、`CFBundleVersion` 为 `0.4.0.38`、`CFBundleIconFile` 为 `Forterm.icns`、`LSMinimumSystemVersion` 为 `12.0`（`Contents/MacOS` 共 243 个文件、22 个 Mach-O 已 ad-hoc 签名）；`Contents/Resources/Forterm.icns`（635,344 字节，SHA256 `f85007f94bb2c55a47258476aec01af12d979449f90a09f7033a693dd4c1e7db`）经 `iconutil --convert iconset` 还原出完整 10 张 PNG 并核验确为新版 B24-2 R1 图标。因检测到本机 `/Applications/Forterm Studio.app` 正在运行（PID `90326`），未强杀用户进程，待退出后覆盖同步。
   - **原生 Mac 窗口与二次唤醒核验**：`tooling/fixture-venv/bin/python tooling/native-check.py --app artifacts/studio-0.4.0-alpha.38-osx-arm64 --out ../test-results/studio/native-alpha38` **13/13 全部通过**（退出码 0）。
-- **Windows CI**：待本次提交推送至 `origin/main` 后由 GitHub Actions `studio-windows.yml` 运行验证（通过后创建 GitHub 预发行版 `studio-v0.4.0-alpha.38`）。
+- **Windows CI**：2026-12-23 已提交推送（`fd9b823`，测试隔离修正 `95fd16d`：`CursorTests.AFloodDoesNotHoldUpTheWindow` 开始时先恢复默认外观设置，不受先运行的测试影响）。Windows CI（run `51243601938`）执行的 988 项测试全部通过（46 项跳过、0 项失败），并已发布 GitHub 预发行版 `studio-v0.4.0-alpha.38`。
 
 `Forterm.Tests`（旧测试）没有运行：这一版没有改 `Forterm.Core` 和 `Forterm.Desktop`。
 
@@ -97,7 +97,7 @@
 
 ## 未做 / 未验证
 
-- 本机 `/Applications/Forterm Studio.app` 因正在运行未自动覆盖，退出后从 DMG 拖入“应用程序”即可生效新图标；Windows 任务栏、开始菜单、桌面快捷方式与安装向导界面的实机显示效果待 Windows 实机查看（Windows CI 会自动验证打包入口链与安装器）。
+- 本机 `/Applications/Forterm Studio.app` 因正在运行未自动覆盖，退出后从 DMG 拖入“应用程序”即可生效新图标；Windows 任务栏、开始菜单、桌面快捷方式与安装向导界面的实机显示效果待 Windows 实机查看（Windows CI 已验证打包入口链与安装器）。
 - 从旧版升级后，Windows 和 macOS 可能因为系统的图标缓存，暂时仍显示旧图标。
 - `forterm-diagnose` 入口原来就没有设置图标，这一版也没有加。
 - macOS 的 `Forterm.icns` 仍由 256px 的 PNG 生成，512px 和 1024px 是放大得到的，在很大的显示尺寸下会偏软。

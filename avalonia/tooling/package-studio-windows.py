@@ -44,7 +44,7 @@ try:
     listing.write_text('\n'.join(lines) + '\n', encoding='utf-8-sig')
     taken = work / 'taken-files.nsh'
     taken.write_text('\n'.join(still(f, f) for f in [*files, 'Uninstall-Forterm-Studio.exe']) + '\n', encoding='utf-8-sig')
-    numeric = a.version.split('-')[0] + '.' + a.version.rsplit('.', 1)[1]
+    numeric = a.version.split('-')[0] + '.' + (a.version.rsplit('.', 1)[1] if '-' in a.version else '0')
     kilobytes = sum((payload / f).stat().st_size for f in files) // 1024
     built = work / output.name
     command = [str(compiler), '-V2', '-INPUTCHARSET', 'UTF8', f'-DAPP_VERSION={a.version}', f'-DAPP_NUMERIC={numeric}', f'-DSOURCE_DIR={payload}', f'-DOUTPUT_FILE={built}',
