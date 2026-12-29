@@ -41,3 +41,9 @@ Additions live in TerminalView.Forterm.cs, with forwarding members on TerminalCo
 - Where the cursor is is looked at only on the UI thread: when a frame is drawn (`RenderCursor`, behind the render throttle) and when the timer ticks. The reader does nothing for it: no message, lock or timer per chunk of output.
 - A cursor the program hides (DECTCEM) is not seen to move; shown again elsewhere, it is lit. Without the focus, or with `CursorBlink` off, it is always drawn, as before.
 - Changed upstream lines: the test in `RenderCursor` (`TerminalView.Render.cs`), and one call each in `OnCursorBlinkTick`, the `CursorBlink` branch of `OnPropertyChanged`, `OnKeyDown` and `OnTextInput` (`TerminalView.cs`) and `OnGotFocus` (`TerminalView.Input.cs`).
+
+## Studio 0.1.2 (keep-scrollback-v21)
+
+- `KeepScrollbackOnClear`: forwards XTerm.NET's switch of that name (keep-scrollback-v17). False by default: `ClearScreen` wipes the page and the scrollback, as before (and as Forterm.Desktop does). A plain property like the other additions, forwarded by `TerminalControl` and set again on a new template; a value set before the emulator exists is carried over in `OnInitialized`.
+- `ClearScreen` with it (`ClearPage`): `CSI H`, `CSI 2 J` into the emulator, nothing to the program. The screen goes into the scrollback, the view returns to the bottom and follows again, and `MaxScrollback` / `ViewportY` are raised at once, so the scroll bar is right without waiting for output. A keyboard selection is dropped (typing would replace text that is no longer to be seen); a mouse selection stays with its text.
+- Changed upstream lines: the start of `ClearScreen` and one `if` in `OnInitialized` (`TerminalView.cs`).

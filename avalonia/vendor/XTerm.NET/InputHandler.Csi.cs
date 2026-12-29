@@ -50,7 +50,18 @@ public partial class InputHandler
     }
 
     /// <summary>Forgets the preceding character. See <see cref="RememberForRepeat"/> for when.</summary>
-    internal void CancelRepeat() => _lastPrinted = null;
+    internal void CancelRepeat()
+    {
+        _lastPrinted = null;
+        _sentHome = false;
+    }
+
+    /// <summary>
+    /// Forterm: the cursor was sent to the top left corner (CUP) and nothing has moved it since. This is what
+    /// tells a terminal's "clear" (<c>CSI H CSI J</c>) from a shell that draws its prompt again on the first row:
+    /// zsh sends <c>CR CSI J</c> there with every new clock in the prompt and every resize.
+    /// </summary>
+    private bool _sentHome;
 
     private void HandleDecLineAttribute(string finalChar)
     {
@@ -374,6 +385,7 @@ public partial class InputHandler
         if (row == 0 && col == 0)
             _terminal.RaiseViewportRedrawStarting();
         _buffer.SetCursor(col, row);
+        _sentHome = row == 0 && col == 0;
     }
 
     private void EraseInDisplay(Params parameters, bool selective = false)
@@ -382,6 +394,12 @@ public partial class InputHandler
 
         if (!selective && (mode == 2 || (mode == 0 && _buffer.X == 0 && _buffer.Y == 0)))
             _terminal.RaiseViewportRedrawStarting();
+
+        // Forterm: the whole screen is about to be blank. What is on it goes into the history first, except
+        // where cells are guarded (SPA) and stay: a form is not moved from under them.
+        if (_terminal.KeepScrollbackOnClear && !selective && !HasGuardedCells()
+            && (mode == 2 || (mode == 0 && _sentHome && _buffer.X == 0 && _buffer.Y == 0)))
+            _buffer.PushScreenToScrollback();
 
         var hasBlocks = _buffer.HasMultiRowSizedRuns;
 
@@ -429,7 +447,11 @@ public partial class InputHandler
                 // Discarding rather than blanking is the point: blanked lines are still scrollable, so the
                 // history stayed reachable with the mouse wheel even though the terminal had been told to
                 // throw it away.
-                _buffer.ClearScrollback();
+                //
+                // Forterm: a host that keeps the history on a clear keeps it here too. `clear` and `cls` both
+                // send this, and their user asked for an empty page, not for an empty session.
+                if (!_terminal.KeepScrollbackOnClear)
+                    _buffer.ClearScrollback();
                 break;
         }
 

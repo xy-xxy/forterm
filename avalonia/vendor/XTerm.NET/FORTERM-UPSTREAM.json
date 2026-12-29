@@ -82,10 +82,11 @@
     "Buffer/TerminalBuffer.cs",
     "InputHandler.Csi.cs",
     "InputHandler.Protection.cs",
+    "InputHandler.cs",
     "Options/TerminalOptions.cs",
     "Search/BufferSearch.cs",
     "Search/SearchTypes.cs",
     "Terminal.cs"
   ],
-  "patchSHA256": "95256a37a4c1aaa862797dadd771464b6510eb4b78b67f00bb7dd31a49718566"
+  "patchSHA256": "e1721ea248752c24e23d9f2054486f8cf849aa202cdfffc382c6f044c54a6e7c"
 }

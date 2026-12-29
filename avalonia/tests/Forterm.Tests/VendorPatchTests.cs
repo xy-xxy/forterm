@@ -83,12 +83,22 @@ public sealed class VendorPatchTests
         return tail || endless || back.Length == 0 ? back : back + "\n";
     }
 
-    /// <summary>What Studio adds to the terminal is off unless the host asks: Forterm.Desktop keeps the cursor it had.</summary>
+    /// <summary>What Studio adds to the terminal is off unless the host asks: Forterm.Desktop keeps the cursor it had, and a
+    /// clear that drops the scrollback.</summary>
     [AvaloniaFact]
     public void TheAdditionsAreOffByDefault()
     {
         var control = new Iciclecreek.Terminal.TerminalControl(); var view = new Iciclecreek.Terminal.TerminalView();
         Assert.False(control.SteadyCursorOnMove || view.SteadyCursorOnMove);
+        Assert.False(control.KeepScrollbackOnClear || view.KeepScrollbackOnClear || new XTerm.Options.TerminalOptions().KeepScrollbackOnClear);
+        using var terminal = new XTerm.Terminal(new XTerm.Options.TerminalOptions { Cols = 20, Rows = 4, Scrollback = 50 });
+        Assert.False(terminal.KeepScrollbackOnClear);
+        for (int i = 0; i < 10; i++) terminal.Write($"row{i}\r\n");
+        terminal.Write("\u001b[H\u001b[2J");
+        Assert.Equal(7, terminal.Buffer.YBase); // erased where it was: the rows of the screen are not kept
+        Assert.Equal("row6", terminal.Buffer.GetLine(6)!.TranslateToString(true));
+        terminal.Write("\u001b[3J");
+        Assert.Equal(0, terminal.Buffer.YBase);
         Assert.True(control.PasteFilter == null && control.PasteSender == null && control.CopyFilter == null && control.HighlightProvider == null && view.GhostText == null);
     }
 }

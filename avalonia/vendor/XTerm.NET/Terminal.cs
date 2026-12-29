@@ -32,6 +32,17 @@ public class Terminal : IDisposable
     /// initial theme require their dedicated runtime APIs or a new terminal.
     /// </summary>
     public TerminalOptions Options { get; }
+
+    /// <summary>
+    /// Forterm: a program that clears the normal screen (<c>CSI 2 J</c>, <c>CSI H CSI J</c>, RIS) empties the page and
+    /// not the session: what was on the screen goes into the scrollback first, and <c>CSI 3 J</c>, which would drop
+    /// the scrollback, is not carried out. The alternate screen is erased as ever. False by default.
+    /// </summary>
+    public bool KeepScrollbackOnClear
+    {
+        get => Options.KeepScrollbackOnClear;
+        set => Options.KeepScrollbackOnClear = value;
+    }
     public Buffer.TerminalBuffer Buffer => _buffer;
     public int Cols { get; private set; }
     public int Rows { get; private set; }
@@ -1068,6 +1079,7 @@ public class Terminal : IDisposable
 
         // Resize buffers
         if (_normalBuffer != null) _normalBuffer.ReflowOnResize = Options.ReflowOnResize;
+        if (_normalBuffer != null) _normalBuffer.KeepsPageOnResize = KeepScrollbackOnClear;
         _normalBuffer?.Resize(cols, rows);
         _altBuffer?.Resize(cols, rows);
 
@@ -1204,7 +1216,16 @@ public class Terminal : IDisposable
             _buffer = _normalBuffer!;
             _usingAltBuffer = false;
             _inputHandler.SetBuffer(_buffer);
+
+            // Forterm: a host that was not told goes on treating the shell as a full-screen program, and one of
+            // those has no history to scroll back to.
+            if (KeepScrollbackOnClear)
+                BufferChanged?.Invoke(this, new TerminalEvents.BufferChangedEventArgs(BufferType.Normal));
         }
+
+        // Forterm: before the width below changes, which may erase the screen.
+        if (KeepScrollbackOnClear)
+            _normalBuffer?.PushScreenToScrollback();
 
         // RIS undoes DECCOLM's 132 columns before anything else -- xterm checks the current
         // width and resizes back to 80, and esctest RIS_ResetDECCOLM checks that it happened.
@@ -1326,8 +1347,8 @@ public class Terminal : IDisposable
         _buffer.SetCursor(0, 0);
         _buffer.ResetScrollRegion();
 
-        // Clear buffers
-        ClearBuffer();
+        // Clear buffers. Forterm: only the screen where the history is kept.
+        ClearBuffer(KeepScrollbackOnClear ? _buffer.YBase : 0);
     }
 
     /// <summary>
@@ -1338,11 +1359,11 @@ public class Terminal : IDisposable
         ClearBuffer();
     }
 
-    private void ClearBuffer()
+    private void ClearBuffer(int firstLine = 0)
     {
         // Clear all lines in the buffer (including scrollback)
         // and reset line attributes (double-width/double-height) to normal
-        for (int i = 0; i < _buffer.Lines.Length; i++)
+        for (int i = firstLine; i < _buffer.Lines.Length; i++)
         {
             var line = _buffer.Lines[i];
             if (line != null)

@@ -1,10 +1,9 @@
 --- a/TerminalControl.cs
 +++ b/TerminalControl.cs
-@@ -18,8 +18,58 @@
-         private TerminalView? _terminalView;
+@@ -19,7 +19,66 @@
          private ScrollBar? _scrollBar;
          private string? _currentDirectory;
-+
+ 
 +        public static readonly StyledProperty<bool> AutoStartOnLoadProperty =
 +            AvaloniaProperty.Register<TerminalControl, bool>(nameof(AutoStartOnLoad), true);
 +        public bool AutoStartOnLoad
@@ -12,7 +11,7 @@
 +            get => GetValue(AutoStartOnLoadProperty);
 +            set => SetValue(AutoStartOnLoadProperty, value);
 +        }
-+
+ 
 +
 +        private Func<string, Task<string?>>? _pasteFilter;
 +        private Func<string, string, bool, Task>? _pasteSender;
@@ -41,14 +40,23 @@
 +        }
 +
 +        private bool _steadyCursorOnMove;
- 
++
 +        /// <inheritdoc cref="TerminalView.SteadyCursorOnMove"/>
 +        public bool SteadyCursorOnMove
 +        {
 +            get => _steadyCursorOnMove;
 +            set { _steadyCursorOnMove = value; if (_terminalView != null) _terminalView.SteadyCursorOnMove = value; }
 +        }
- 
++
++        private bool _keepScrollbackOnClear;
++
++        /// <inheritdoc cref="TerminalView.KeepScrollbackOnClear"/>
++        public bool KeepScrollbackOnClear
++        {
++            get => _keepScrollbackOnClear;
++            set { _keepScrollbackOnClear = value; if (_terminalView != null) _terminalView.KeepScrollbackOnClear = value; }
++        }
++
 +        /// <inheritdoc cref="TerminalView.HighlightProvider"/>
 +        public Func<string, System.Collections.Generic.IReadOnlyList<TextHighlight>>? HighlightProvider
 +        {
@@ -59,14 +67,14 @@
          public static readonly StyledProperty<TextDecorationLocation?> TextDecorationsProperty =
              AvaloniaProperty.Register<TerminalControl, TextDecorationLocation?>(
                  nameof(TextDecorations),
-@@ -682,6 +732,21 @@
+@@ -682,7 +741,22 @@
  
          /// <inheritdoc cref="TerminalView.SearchCurrentIndex"/>
          public int SearchCurrentIndex => _terminalView?.SearchCurrentIndex ?? -1;
 +
 +        /// <inheritdoc cref="TerminalView.OutputWritten"/>
 +        public long OutputWritten => _terminalView?.OutputWritten ?? 0;
-+
+ 
 +        /// <inheritdoc cref="TerminalView.ReadCursorLine"/>
 +        public TerminalCursorLine? ReadCursorLine() => _terminalView?.ReadCursorLine();
 +
@@ -78,10 +86,11 @@
 +
 +        /// <inheritdoc cref="TerminalView.RefreshSearch"/>
 +        public int RefreshSearch() => _terminalView?.RefreshSearch() ?? 0;
- 
++
          /// <inheritdoc cref="TerminalView.SearchTruncated"/>
          public bool SearchTruncated => _terminalView?.SearchTruncated ?? false;
-@@ -866,6 +931,11 @@
+ 
+@@ -866,6 +940,13 @@
              if (_terminalView != null)
              {
                  _terminalView.Options = Options ?? new XTerm.Options.TerminalOptions();
@@ -90,12 +99,14 @@
 +                _terminalView.CopyFilter = _copyFilter;
 +                _terminalView.HighlightProvider = _highlightProvider;
 +                _terminalView.SteadyCursorOnMove = _steadyCursorOnMove;
++                if (_keepScrollbackOnClear)
++                    _terminalView.KeepScrollbackOnClear = true;
                  _terminalView.PropertyChanged += OnTerminalViewPropertyChanged;
                  _terminalView.ProcessExited += OnTerminalViewProcessExited;
                  _terminalView.WritingMessage += OnTerminalViewWritingMessage;
 --- /dev/null
 +++ b/TerminalView.Forterm.cs
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,464 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Text;
@@ -103,6 +114,7 @@
 +using System.Threading.Tasks;
 +using Avalonia;
 +using Avalonia.Media;
++using Avalonia.Threading;
 +using XTerm.Buffer;
 +using XTerm.Common;
 +
@@ -391,6 +403,72 @@
 +                return;
 +            _cursorDark = false;
 +            RequestPaint();
++        }
++
++        private bool _keepScrollbackOnClear;
++
++        /// <summary>
++        /// Clearing empties the page, not the session: what was on the screen goes into the scrollback, and the
++        /// scrollback stays. Holds for <see cref="ClearScreen"/> and for what a program sends (<c>clear</c>, Ctrl+L,
++        /// <c>cls</c>, <c>reset</c>); full-screen programs on the alternate screen are not touched. False by default:
++        /// <see cref="ClearScreen"/> and <c>CSI 3 J</c> drop the scrollback.
++        /// See <see cref="XTerm.Terminal.KeepScrollbackOnClear"/>.
++        /// </summary>
++        public bool KeepScrollbackOnClear
++        {
++            get => _terminal?.KeepScrollbackOnClear ?? _keepScrollbackOnClear;
++            set
++            {
++                _keepScrollbackOnClear = value;
++                if (_terminal != null)
++                    _terminal.KeepScrollbackOnClear = value;
++            }
++        }
++
++        /// <summary><see cref="ClearScreen"/> with <see cref="KeepScrollbackOnClear"/>: an empty page with the cursor at its
++        /// top, shown even when the view was scrolled back. Nothing is sent to the program.</summary>
++        private void ClearPage()
++        {
++            int oldMax, oldY, newMax, newY;
++            lock (_terminalLock)
++            {
++                oldMax = MaxScrollback;
++                oldY = _terminal.Buffer.ViewportY;
++
++                System.Threading.Interlocked.Increment(ref _liveWriteGeneration);
++                _terminal.Write("\u001b[H\u001b[2J");   // home, and the screen into the scrollback
++                _terminal.Buffer.ScrollToBottom();
++                _followBottom = _isAlternateBuffer || _autoScroll;
++
++                // A selection made with the keyboard is of the line the shell is editing: typing would replace what is no
++                // longer to be seen. Where that line began is not on the page either. A mouse selection goes with its text.
++                if (_kbSelAnchor is not null)
++                {
++                    _kbSelAnchor = null;
++                    _kbSelWholeInput = false;
++                    _terminal.Selection.ClearSelection();
++                }
++                _inputStartRow = -1;
++                _lastOutputRow = _terminal.Buffer.YBase + _terminal.Buffer.Y;
++
++                newMax = MaxScrollback;
++                newY = _terminal.Buffer.ViewportY;
++            }
++
++            // Now, not with the next output: the scroll bar has a longer way up already.
++            if (Dispatcher.UIThread.CheckAccess())
++                Notify();
++            else
++                Dispatcher.UIThread.Post(Notify);
++            RequestPaint();
++
++            void Notify()
++            {
++                if (oldMax != newMax)
++                    RaisePropertyChanged(MaxScrollbackProperty, oldMax, newMax);
++                if (oldY != newY)
++                    RaisePropertyChanged(ViewportYProperty, oldY, newY);
++            }
 +        }
 +
 +        private string? _ghostText;
@@ -720,7 +798,16 @@
              "Segoe UI Emoji,Apple Color Emoji,Noto Color Emoji,monospace");
  
          public static readonly StyledProperty<FontFamily> FontFamilyProperty =
-@@ -1537,6 +1545,7 @@
+@@ -1418,6 +1426,8 @@
+             // view before it was initialised. The setter cannot reach the emulator that early because it does
+             // not exist yet, so the value is carried across here instead of being silently lost.
+             options.Scrollback = _bufferSize;
++            if (_keepScrollbackOnClear)
++                options.KeepScrollbackOnClear = true;
+ 
+             // Off by default on EVERY platform now -- see ConvertEol, which carries the host's
+             // choice. This used to be forced on everywhere but Windows, on the theory that a raw
+@@ -1537,6 +1547,7 @@
  
              // Initialize IME client
              _inputMethodClient = new TerminalInputMethodClient(this);
@@ -728,7 +815,21 @@
          }
  
          /// <summary>
-@@ -2171,6 +2180,8 @@
+@@ -1717,6 +1728,13 @@
+         {
+             if (_terminal == null) return;
+ 
++            // Forterm: with KeepScrollbackOnClear only the page is wiped (TerminalView.Forterm.cs).
++            if (_terminal.KeepScrollbackOnClear)
++            {
++                ClearPage();
++                return;
++            }
++
+             lock (_terminalLock)
+             {
+                 Interlocked.Increment(ref _liveWriteGeneration);
+@@ -2171,6 +2189,8 @@
              if (change.Property == OptionsProperty && _terminal != null &&
                  !ReferenceEquals(change.NewValue, _terminal.Options))
              {
@@ -737,7 +838,7 @@
                  SetCurrentValue(OptionsProperty, _terminal.Options);
                  return;
              }
-@@ -2242,6 +2253,7 @@
+@@ -2242,6 +2262,7 @@
                      _cursorBlinkTimer.Stop();
                      _cursorBlinkOn = true;  // Reset to visible when blinking stops
                  }
@@ -745,7 +846,7 @@
              }
              else if (change.Property == OutputReceivedOnReadTaskProperty)
              {
-@@ -2257,7 +2269,7 @@
+@@ -2257,7 +2278,7 @@
  
          private async void OnLoaded(object? sender, RoutedEventArgs e)
          {
@@ -754,7 +855,7 @@
              {
                  await LaunchProcess();
              }
-@@ -2336,6 +2348,7 @@
+@@ -2336,6 +2357,7 @@
                  return;
  
              _disposed = true;
@@ -762,7 +863,7 @@
  
              // The uploads go HERE and not on visual detach: detachment happens during ordinary
              // initialisation and reparenting, both followed by more painting. A frame still in flight
-@@ -2502,6 +2515,7 @@
+@@ -2502,6 +2524,7 @@
              if (CursorBlink && IsFocused)
              {
                  _cursorBlinkOn = !_cursorBlinkOn;
@@ -770,7 +871,7 @@
  
                  // Over the VIEWPORT, not over buffer rows 0..Rows.
                  //
-@@ -2818,7 +2832,10 @@
+@@ -2818,7 +2841,10 @@
                  // and without it a user who scrolled up types blind. Past the bare modifiers for the same
                  // reason the selection-clear below skips them: pressing Ctrl on its own is not typing.
                  if (!IsModifierKey(e.Key))
@@ -781,7 +882,7 @@
  
                  // Shift + navigation extends a selection in the buffer rather than sending the modified
                  // cursor sequence (ESC[1;2C and friends), which no interactive shell binds — zsh just
-@@ -3270,6 +3287,8 @@
+@@ -3270,6 +3296,8 @@
                  base.OnTextInput(e);
                  return;
              }
@@ -790,7 +891,7 @@
  
              // In Win32 input mode ordinary keys are already reported as records from KeyDown, so
              // sending their text again here would double every keystroke -- which is what the blanket
-@@ -3672,59 +3691,36 @@
+@@ -3672,59 +3700,36 @@
              InvalidateVisual();
          }
  
@@ -807,18 +908,18 @@
 -                // narrows the terminal rather than pushing text off the right-hand edge. Clamped the
 -                // same way Render and PointerColumn clamp it -- a negative width must not mint columns.
 -                int newCols = Math.Max(1, (int)((finalSize.Width - Math.Max(0, GutterWidth)) / _charWidth));
+-
+-                // The status row comes off the height the way the gutter comes off the width: before
+-                // anything is counted, so the grid never contains it. An application told it has 24
+-                // rows must have 24 rows it can actually write to -- a status line carved out of the
+-                // grid afterwards would leave it addressing a row that is not there.
+-                int newRows = Math.Max(1, (int)((finalSize.Height - StatusLineHeight) / _charHeight));
 +                _gridResizeQueued = true;
 +                Dispatcher.UIThread.Post(ApplyArrangedGridSize, DispatcherPriority.Background);
 +            }
 +            return finalSize;
 +        }
  
--                // The status row comes off the height the way the gutter comes off the width: before
--                // anything is counted, so the grid never contains it. An application told it has 24
--                // rows must have 24 rows it can actually write to -- a status line carved out of the
--                // grid afterwards would leave it addressing a row that is not there.
--                int newRows = Math.Max(1, (int)((finalSize.Height - StatusLineHeight) / _charHeight));
--
 -                // Only resize if dimensions have changed
 -                if (newCols != _terminal.Cols || newRows != _terminal.Rows)
 -                {
@@ -875,7 +976,7 @@
          }
  
  
-@@ -3786,6 +3782,8 @@
+@@ -3786,6 +3791,8 @@
              // cache stores finished draw calls, and the blocks are deliberately NOT drawn here.
              hasSizedRuns = line.HasSizedRuns;
  
@@ -884,7 +985,7 @@
              for (int x = 0; x < _terminal.Cols;)
              {
                  if (x >= line.Length)
-@@ -3805,6 +3803,7 @@
+@@ -3805,6 +3812,7 @@
                  int[]? blocks = null;
                  bool fallbackRun = false;
                  var runHasBackdrop = CoveredByBackdrop(painted, x, x + Math.Max(1, cell.Width));
@@ -892,7 +993,7 @@
  
                  // Cells under a Sixel are drawn like any others, as xterm draws them: the picture goes
                  // over them, so an opaque pixel hides the cell and one left unset under background
-@@ -3877,6 +3876,7 @@
+@@ -3877,6 +3885,7 @@
                              // coverage changes so suppressing that fill affects only columns with a
                              // negative-z picture behind them, not every same-style cell beside it.
                              || CoveredByBackdrop(painted, x, x + 1) != runHasBackdrop
@@ -900,7 +1001,7 @@
                              || (hasSizedRuns && line.TryGetSizedRunAt(x, out _))
                              || IsBlockCell(currentCell) != blockRun
                              || (!blockRun && x > runStartX && (fallbackRun || NeedsFallback(currentCell, primaryMap))))
-@@ -3930,6 +3930,8 @@
+@@ -3930,6 +3939,8 @@
  
                  var background = cell.GetBackgroundBrush(_palette, this.Background);
                  var foreground = cell.GetForegroundBrush(_palette, this.Foreground, _boldIsBright);

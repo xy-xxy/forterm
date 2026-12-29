@@ -1426,6 +1426,8 @@ namespace Iciclecreek.Terminal
             // view before it was initialised. The setter cannot reach the emulator that early because it does
             // not exist yet, so the value is carried across here instead of being silently lost.
             options.Scrollback = _bufferSize;
+            if (_keepScrollbackOnClear)
+                options.KeepScrollbackOnClear = true;
 
             // Off by default on EVERY platform now -- see ConvertEol, which carries the host's
             // choice. This used to be forced on everywhere but Windows, on the theory that a raw
@@ -1725,6 +1727,13 @@ namespace Iciclecreek.Terminal
         public void ClearScreen()
         {
             if (_terminal == null) return;
+
+            // Forterm: with KeepScrollbackOnClear only the page is wiped (TerminalView.Forterm.cs).
+            if (_terminal.KeepScrollbackOnClear)
+            {
+                ClearPage();
+                return;
+            }
 
             lock (_terminalLock)
             {

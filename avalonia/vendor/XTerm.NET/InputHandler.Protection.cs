@@ -38,6 +38,26 @@ public partial class InputHandler
     /// </summary>
     private bool _protectionUsed;
 
+    /// <summary>Forterm: whether an erase of the whole screen would leave guarded cells standing.</summary>
+    private bool HasGuardedCells()
+    {
+        if (!_protectionUsed || _protectionMode != ProtectionIso)
+            return false;
+
+        for (var row = 0; row < _terminal.Rows; row++)
+        {
+            if (_buffer.GetLine(_buffer.YBase + row) is not { } line)
+                continue;
+            for (var col = 0; col < line.Length; col++)
+            {
+                if (line[col].Attributes.IsGuarded())
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>Blanks the whole visible screen with the erase attributes -- DECCOLM's clear.</summary>
     internal void EraseWholeScreen()
     {

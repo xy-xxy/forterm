@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Media;
+using Avalonia.Threading;
 using XTerm.Buffer;
 using XTerm.Common;
 
@@ -293,6 +294,72 @@ namespace Iciclecreek.Terminal
                 return;
             _cursorDark = false;
             RequestPaint();
+        }
+
+        private bool _keepScrollbackOnClear;
+
+        /// <summary>
+        /// Clearing empties the page, not the session: what was on the screen goes into the scrollback, and the
+        /// scrollback stays. Holds for <see cref="ClearScreen"/> and for what a program sends (<c>clear</c>, Ctrl+L,
+        /// <c>cls</c>, <c>reset</c>); full-screen programs on the alternate screen are not touched. False by default:
+        /// <see cref="ClearScreen"/> and <c>CSI 3 J</c> drop the scrollback.
+        /// See <see cref="XTerm.Terminal.KeepScrollbackOnClear"/>.
+        /// </summary>
+        public bool KeepScrollbackOnClear
+        {
+            get => _terminal?.KeepScrollbackOnClear ?? _keepScrollbackOnClear;
+            set
+            {
+                _keepScrollbackOnClear = value;
+                if (_terminal != null)
+                    _terminal.KeepScrollbackOnClear = value;
+            }
+        }
+
+        /// <summary><see cref="ClearScreen"/> with <see cref="KeepScrollbackOnClear"/>: an empty page with the cursor at its
+        /// top, shown even when the view was scrolled back. Nothing is sent to the program.</summary>
+        private void ClearPage()
+        {
+            int oldMax, oldY, newMax, newY;
+            lock (_terminalLock)
+            {
+                oldMax = MaxScrollback;
+                oldY = _terminal.Buffer.ViewportY;
+
+                System.Threading.Interlocked.Increment(ref _liveWriteGeneration);
+                _terminal.Write("\u001b[H\u001b[2J");   // home, and the screen into the scrollback
+                _terminal.Buffer.ScrollToBottom();
+                _followBottom = _isAlternateBuffer || _autoScroll;
+
+                // A selection made with the keyboard is of the line the shell is editing: typing would replace what is no
+                // longer to be seen. Where that line began is not on the page either. A mouse selection goes with its text.
+                if (_kbSelAnchor is not null)
+                {
+                    _kbSelAnchor = null;
+                    _kbSelWholeInput = false;
+                    _terminal.Selection.ClearSelection();
+                }
+                _inputStartRow = -1;
+                _lastOutputRow = _terminal.Buffer.YBase + _terminal.Buffer.Y;
+
+                newMax = MaxScrollback;
+                newY = _terminal.Buffer.ViewportY;
+            }
+
+            // Now, not with the next output: the scroll bar has a longer way up already.
+            if (Dispatcher.UIThread.CheckAccess())
+                Notify();
+            else
+                Dispatcher.UIThread.Post(Notify);
+            RequestPaint();
+
+            void Notify()
+            {
+                if (oldMax != newMax)
+                    RaisePropertyChanged(MaxScrollbackProperty, oldMax, newMax);
+                if (oldY != newY)
+                    RaisePropertyChanged(ViewportYProperty, oldY, newY);
+            }
         }
 
         private string? _ghostText;

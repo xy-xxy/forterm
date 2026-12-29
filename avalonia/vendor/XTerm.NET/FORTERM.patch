@@ -78,6 +78,36 @@
          if (startCol > 0 && GetWidth(startCol - 1) == 2)
          {
              _cells[startCol - 1] = fillCell;
+@@ -1218,6 +1232,29 @@
+         // Cache and HasWideCells describe rendering/history, not the current contents.
+         return IsWrapped || LineAttribute != LineAttribute.Normal
+             || HasImages || HasMarks || HasLinks || HasSizedRuns;
++    }
++
++    /// <summary>
++    /// Forterm: whether anything of this line can be seen: text, a background or a line drawn on blanks, a
++    /// picture, a block. A row that continues the one above it counts too. Unlike <see cref="HasSnapshotContent"/>,
++    /// blanks that only carry a text colour, and marks, do not.
++    /// </summary>
++    internal bool HasVisibleContent()
++    {
++        if (_isWrapped || HasImages || HasSizedRuns)
++            return true;
++
++        var background = AttributeData.Default.GetBgColor();
++        for (var i = 0; i < _length; i++)
++        {
++            ref var cell = ref _cells[i];
++            if ((!cell.IsSpace() && !cell.IsEmpty()) || cell.ClusterId != Common.ClusterTable.None
++                || cell.Attributes.GetBgColor() != background || cell.Attributes.IsInverse()
++                || cell.Attributes.IsUnderline() || cell.Attributes.IsOverline() || cell.Attributes.IsStrikethrough())
++                return true;
++        }
++
++        return false;
+     }
+ 
+     /// <summary>
 --- a/Buffer/TerminalBuffer.cs
 +++ b/Buffer/TerminalBuffer.cs
 @@ -199,7 +199,8 @@
@@ -90,7 +120,86 @@
  
      /// <summary>
      /// Gets a line from the buffer.
-@@ -850,6 +851,10 @@
+@@ -359,6 +360,78 @@
+     }
+ 
+     /// <summary>
++    /// Forterm: moves what is on the screen into the scrollback, down to the last row that shows anything, so
++    /// that clearing the screen does not lose it. The unused rows below stay out of the history.
++    /// </summary>
++    /// <remarks>
++    /// <para>The rows go the way of any line that scrolls off the top (<see cref="ScrollUp"/>), whatever margins a
++    /// program left behind. The cursor keeps its place on the screen, and so does the one DECSC saved: nothing
++    /// was printed, the screen is only about to be blank.</para>
++    /// <para>Does nothing on a screen without history: the alternate one, the status line, a scrollback of 0.</para>
++    /// </remarks>
++    internal void PushScreenToScrollback()
++    {
++        if (!_hasScrollback || _lines.MaxLength <= _rows)
++            return;
++
++        var count = 0;
++        for (var row = 0; row < _rows; row++)
++        {
++            var line = GetLine(_yBase + row);
++            if (line is null || !line.HasVisibleContent())
++                continue;
++
++            count = Math.Max(count, row + 1);
++            if (!HasMultiRowSizedRuns)
++                continue;
++
++            // A block hangs over rows of blank cells below its own; they go with it or it is torn.
++            foreach (var run in line.SizedRuns)
++                count = Math.Max(count, Math.Min(_rows, row + run.Rows));
++        }
++
++        if (count == 0)
++            return;
++
++        var saved = SavedCursorState.Y - _yBase;
++        var (top, bottom, left, right) = (_scrollTop, _scrollBottom, _scrollLeft, _scrollRight);
++        (_scrollTop, _scrollBottom, _scrollLeft, _scrollRight) = (0, _rows - 1, 0, _cols - 1);
++        try
++        {
++            ScrollUp(count);
++        }
++        finally
++        {
++            (_scrollTop, _scrollBottom, _scrollLeft, _scrollRight) = (top, bottom, left, right);
++        }
++        SavedCursorState.Y = saved + _yBase;
++    }
++
++    /// <summary>Forterm: see <see cref="FitRowsBelowCursor"/>. The terminal sets it with
++    /// <see cref="Terminal.KeepScrollbackOnClear"/> on the normal screen.</summary>
++    internal bool KeepsPageOnResize { get; set; }
++
++    /// <summary>
++    /// Forterm: takes the rows a new height needs, or no longer needs, from the blank ones below the cursor, as
++    /// xterm.js does. A page that was cleared has its history right above it: without this a taller window pulls
++    /// back what was just cleared, and a smaller one, once the history is full, pushes the prompt off the page.
++    /// A cursor on the last row leaves nothing to do, and the resize goes on as ever.
++    /// </summary>
++    private void FitRowsBelowCursor(int newCols, int newRows, BufferCell blank)
++    {
++        bool RoomBelow() => _lines.Length > _yBase + _y + 1 && _lines[_lines.Length - 1]?.HasVisibleContent() == false;
++
++        while (_lines.Length > _yBase + newRows && RoomBelow())
++            _lines.Pop();
++
++        if (newRows > _rows && RoomBelow())
++        {
++            while (_lines.Length < _yBase + newRows)
++                _lines.Push(new BufferLine(newCols, blank));
++        }
++    }
++
++    /// <summary>
+     /// Scrolls the scrolling region down — reverse scrolling — with the same dispatch as
+     /// <see cref="ScrollUp"/>: whole lines when the margins are full width, a column box when
+     /// they are narrowed. Nothing reaches scrollback in either direction.
+@@ -850,6 +923,10 @@
      /// </summary>
      public void Resize(int newCols, int newRows)
      {
@@ -101,7 +210,7 @@
          // Only a wrap chain drops its pictures now. Reflow re-wraps a logical line by copying
          // ranges of cells between lines, and a run anchored to a column would end up describing
          // content that is no longer there.
-@@ -884,7 +889,7 @@
+@@ -884,10 +961,13 @@
          {
              for (int i = 0; i < _lines.Length; i++)
              {
@@ -110,7 +219,13 @@
              }
          }
  
-@@ -924,7 +929,7 @@
++        if (KeepsPageOnResize)
++            FitRowsBelowCursor(newCols, newRows, nullCell);
++
+         // Outside the "has lines" guard on purpose. A buffer built with zero rows -- which the
+         // constructor allows -- could never be brought to life by a later resize while this sat
+         // inside it: Lines.Length stayed 0 and the next write indexed an empty list.
+@@ -924,7 +1004,7 @@
              {
                  for (int i = 0; i < _lines.Length; i++)
                  {
@@ -119,14 +234,13 @@
                  }
              }
          }
-@@ -1024,7 +1029,44 @@
-                 SavedCursorState.Y = Math.Max(SavedCursorState.Y - amountToTrim, 0);
+@@ -1025,8 +1105,45 @@
              }
              _lines.Resize(newMaxLength);
-+        }
+         }
 +        RestoreResizeAnchor(savedAnchor, newCols);
-+    }
-+
+     }
+ 
 +    private readonly record struct ResizeAnchor(BufferLine? Line, int Column, int[]? Lengths, int Offset, int OriginalY, bool PendingWrap);
 +    private ResizeAnchor CaptureResizeAnchor(int newCols)
 +    {
@@ -156,17 +270,74 @@
 +            column = anchor.Offset;
 +            while (row < lengths.Length - 1 && column >= lengths[row]) { if (anchor.PendingWrap && column == lengths[row] && column == newCols) break; column -= lengths[row]; row++; }
 +            column = Math.Min(column, lengths[row]);
-         }
++        }
 +        SavedCursorState.Y = Math.Min(first + row, Math.Max(0, _lines.Length - 1));
 +        bool pending = anchor.PendingWrap && column == newCols && newCols > 0;
 +        SavedCursorState.X = Math.Clamp(column, 0, Math.Max(0, pending ? newCols : newCols - 1));
 +        SavedCursorState.PendingWrap = pending;
-     }
- 
++    }
++
      private void ReflowLarger(int newCols, int newRows)
+     {
+         var nullCell = BufferCell.Space;
 --- a/InputHandler.Csi.cs
 +++ b/InputHandler.Csi.cs
-@@ -449,7 +449,7 @@
+@@ -50,8 +50,19 @@
+     }
+ 
+     /// <summary>Forgets the preceding character. See <see cref="RememberForRepeat"/> for when.</summary>
+-    internal void CancelRepeat() => _lastPrinted = null;
++    internal void CancelRepeat()
++    {
++        _lastPrinted = null;
++        _sentHome = false;
++    }
+ 
++    /// <summary>
++    /// Forterm: the cursor was sent to the top left corner (CUP) and nothing has moved it since. This is what
++    /// tells a terminal's "clear" (<c>CSI H CSI J</c>) from a shell that draws its prompt again on the first row:
++    /// zsh sends <c>CR CSI J</c> there with every new clock in the prompt and every resize.
++    /// </summary>
++    private bool _sentHome;
++
+     private void HandleDecLineAttribute(string finalChar)
+     {
+         var line = _buffer.Lines[_buffer.Y + _buffer.YBase];
+@@ -374,6 +385,7 @@
+         if (row == 0 && col == 0)
+             _terminal.RaiseViewportRedrawStarting();
+         _buffer.SetCursor(col, row);
++        _sentHome = row == 0 && col == 0;
+     }
+ 
+     private void EraseInDisplay(Params parameters, bool selective = false)
+@@ -382,6 +394,12 @@
+ 
+         if (!selective && (mode == 2 || (mode == 0 && _buffer.X == 0 && _buffer.Y == 0)))
+             _terminal.RaiseViewportRedrawStarting();
++
++        // Forterm: the whole screen is about to be blank. What is on it goes into the history first, except
++        // where cells are guarded (SPA) and stay: a form is not moved from under them.
++        if (_terminal.KeepScrollbackOnClear && !selective && !HasGuardedCells()
++            && (mode == 2 || (mode == 0 && _sentHome && _buffer.X == 0 && _buffer.Y == 0)))
++            _buffer.PushScreenToScrollback();
+ 
+         var hasBlocks = _buffer.HasMultiRowSizedRuns;
+ 
+@@ -429,7 +447,11 @@
+                 // Discarding rather than blanking is the point: blanked lines are still scrollable, so the
+                 // history stayed reachable with the mouse wheel even though the terminal had been told to
+                 // throw it away.
+-                _buffer.ClearScrollback();
++                //
++                // Forterm: a host that keeps the history on a clear keeps it here too. `clear` and `cls` both
++                // send this, and their user asked for an empty page, not for an empty session.
++                if (!_terminal.KeepScrollbackOnClear)
++                    _buffer.ClearScrollback();
+                 break;
+         }
+ 
+@@ -449,7 +471,7 @@
          switch (mode)
          {
              case 0: // Erase to right
@@ -175,7 +346,7 @@
                  // With its tail erased, this line no longer wraps onto the next -- xterm's
                  // ClearRight clears the wrap flag, and reverse-wrap reads it.
                  BreakWrapFromAbove(_buffer.Y + 1);
-@@ -462,7 +462,7 @@
+@@ -462,7 +484,7 @@
                      EraseBlocksHangingOver(_buffer.Y + _buffer.YBase, 0, _buffer.X + 1);
                  break;
              case 2: // Erase entire line
@@ -184,7 +355,7 @@
                  if (_buffer.HasMultiRowSizedRuns)
                      EraseBlocksHangingOver(_buffer.Y + _buffer.YBase, 0, _terminal.Cols);
                  break;
-@@ -1682,7 +1682,7 @@
+@@ -1682,7 +1704,7 @@
      private void SaveCursor()
      {
          _buffer.SavedCursorState.X = _buffer.X;
@@ -193,7 +364,7 @@
          _buffer.SavedCursorState.Attr = _curAttr;
          _buffer.SavedCursorState.Charset = _currentCharset;
          // The DESIGNATIONS as well as which G-set is active. ESC ( 0 changes what G0 means, not
-@@ -1704,9 +1704,9 @@
+@@ -1704,9 +1726,9 @@
          // it, so the next character overwrote that cell rather than wrapping, and the flag set
          // below could not undo it: the coordinate was already gone.
          if (_buffer.SavedCursorState.PendingWrap)
@@ -207,7 +378,34 @@
          if (designations is not null)
 --- a/InputHandler.Protection.cs
 +++ b/InputHandler.Protection.cs
-@@ -79,13 +79,15 @@
+@@ -38,6 +38,26 @@
+     /// </summary>
+     private bool _protectionUsed;
+ 
++    /// <summary>Forterm: whether an erase of the whole screen would leave guarded cells standing.</summary>
++    private bool HasGuardedCells()
++    {
++        if (!_protectionUsed || _protectionMode != ProtectionIso)
++            return false;
++
++        for (var row = 0; row < _terminal.Rows; row++)
++        {
++            if (_buffer.GetLine(_buffer.YBase + row) is not { } line)
++                continue;
++            for (var col = 0; col < line.Length; col++)
++            {
++                if (line[col].Attributes.IsGuarded())
++                    return true;
++            }
++        }
++
++        return false;
++    }
++
+     /// <summary>Blanks the whole visible screen with the erase attributes -- DECCOLM's clear.</summary>
+     internal void EraseWholeScreen()
+     {
+@@ -79,13 +99,15 @@
      /// Only ED asks for this; see the note on <c>wholeLine</c> below.
      /// </param>
      private void EraseLineCells(BufferLine? line, int start, int end, bool selective,
@@ -224,22 +422,44 @@
  
          // A line erased in full by ED goes back to single width. The attribute describes how
          // the line is DRAWN, and a line ED has cleared has nothing left to draw at double size
+--- a/InputHandler.cs
++++ b/InputHandler.cs
+@@ -601,8 +601,12 @@
+ 
+         // Any sequence between a print and a REP means there is no preceding character any more.
+         // REP is the one exemption: the character IT prints becomes the preceding one.
++        // Forterm: neither a colour nor a mode moves the cursor from where CUP sent it (_sentHome).
++        var sentHome = _sentHome;
+         if (command != CsiCommand.RepeatPrecedingCharacter)
+             CancelRepeat();
++        if (command is CsiCommand.EraseInDisplay or CsiCommand.SelectGraphicRendition or CsiCommand.SetMode or CsiCommand.ResetMode)
++            _sentHome = sentHome;
+ 
+         switch (command)
+         {
 --- a/Options/TerminalOptions.cs
 +++ b/Options/TerminalOptions.cs
-@@ -27,6 +27,8 @@
+@@ -27,7 +27,14 @@
      /// </summary>
      public int Rows { get; set; } = 24;
  
 +    public bool ReflowOnResize { get; set; } = true;
 +
      /// <summary>
++    /// Forterm: clearing the normal screen keeps what was on it. See <see cref="Terminal.KeepScrollbackOnClear"/>.
++    /// </summary>
++    public bool KeepScrollbackOnClear { get; set; }
++
++    /// <summary>
      /// Amount of scrollback in the terminal. 0 disables scrollback.
      /// </summary>
-@@ -454,6 +456,7 @@
+     /// <remarks>
+@@ -454,6 +461,8 @@
      {
          Cols = other.Cols;
          Rows = other.Rows;
 +        ReflowOnResize = other.ReflowOnResize;
++        KeepScrollbackOnClear = other.KeepScrollbackOnClear;
          Scrollback = other.Scrollback;
          TabStopWidth = other.TabStopWidth;
          BellSound = other.BellSound;
@@ -394,7 +614,25 @@
  }
 --- a/Terminal.cs
 +++ b/Terminal.cs
-@@ -785,7 +785,7 @@
+@@ -32,6 +32,17 @@
+     /// initial theme require their dedicated runtime APIs or a new terminal.
+     /// </summary>
+     public TerminalOptions Options { get; }
++
++    /// <summary>
++    /// Forterm: a program that clears the normal screen (<c>CSI 2 J</c>, <c>CSI H CSI J</c>, RIS) empties the page and
++    /// not the session: what was on the screen goes into the scrollback first, and <c>CSI 3 J</c>, which would drop
++    /// the scrollback, is not carried out. The alternate screen is erased as ever. False by default.
++    /// </summary>
++    public bool KeepScrollbackOnClear
++    {
++        get => Options.KeepScrollbackOnClear;
++        set => Options.KeepScrollbackOnClear = value;
++    }
+     public Buffer.TerminalBuffer Buffer => _buffer;
+     public int Cols { get; private set; }
+     public int Rows { get; private set; }
+@@ -785,7 +796,7 @@
          Colors = new ColorPalette(Options.Theme);
  
          // Initialize buffers
@@ -403,11 +641,55 @@
          _altBuffer = new Buffer.TerminalBuffer(Cols, Rows, 0, hasScrollback: false);
          _normalBuffer.LineExitedViewport += line => RaiseLineExitedViewport(line, BufferType.Normal, LineExitReason.Scrolled);
          _altBuffer.LineExitedViewport += line => RaiseLineExitedViewport(line, BufferType.Alternate, LineExitReason.Scrolled);
-@@ -1067,6 +1067,7 @@
+@@ -1067,6 +1078,8 @@
          ResetTabStops();
  
          // Resize buffers
 +        if (_normalBuffer != null) _normalBuffer.ReflowOnResize = Options.ReflowOnResize;
++        if (_normalBuffer != null) _normalBuffer.KeepsPageOnResize = KeepScrollbackOnClear;
          _normalBuffer?.Resize(cols, rows);
          _altBuffer?.Resize(cols, rows);
  
+@@ -1203,8 +1216,17 @@
+             _buffer = _normalBuffer!;
+             _usingAltBuffer = false;
+             _inputHandler.SetBuffer(_buffer);
++
++            // Forterm: a host that was not told goes on treating the shell as a full-screen program, and one of
++            // those has no history to scroll back to.
++            if (KeepScrollbackOnClear)
++                BufferChanged?.Invoke(this, new TerminalEvents.BufferChangedEventArgs(BufferType.Normal));
+         }
+ 
++        // Forterm: before the width below changes, which may erase the screen.
++        if (KeepScrollbackOnClear)
++            _normalBuffer?.PushScreenToScrollback();
++
+         // RIS undoes DECCOLM's 132 columns before anything else -- xterm checks the current
+         // width and resizes back to 80, and esctest RIS_ResetDECCOLM checks that it happened.
+         if (ColumnMode132)
+@@ -1325,8 +1347,8 @@
+         _buffer.SetCursor(0, 0);
+         _buffer.ResetScrollRegion();
+ 
+-        // Clear buffers
+-        ClearBuffer();
++        // Clear buffers. Forterm: only the screen where the history is kept.
++        ClearBuffer(KeepScrollbackOnClear ? _buffer.YBase : 0);
+     }
+ 
+     /// <summary>
+@@ -1337,11 +1359,11 @@
+         ClearBuffer();
+     }
+ 
+-    private void ClearBuffer()
++    private void ClearBuffer(int firstLine = 0)
+     {
+         // Clear all lines in the buffer (including scrollback)
+         // and reset line attributes (double-width/double-height) to normal
+-        for (int i = 0; i < _buffer.Lines.Length; i++)
++        for (int i = firstLine; i < _buffer.Lines.Length; i++)
+         {
+             var line = _buffer.Lines[i];
+             if (line != null)

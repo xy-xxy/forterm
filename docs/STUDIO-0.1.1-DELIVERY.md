@@ -107,7 +107,7 @@
 - **DMG**：`hdiutil verify` 通过；只读挂载后 `codesign --verify --deep --strict` 通过；`Contents/Info.plist` 中 `CFBundleShortVersionString` 为 `0.1.1`、`CFBundleVersion` 为 `0.1.1.0`、`CFBundleIconFile` 为 `Forterm.icns`、`LSMinimumSystemVersion` 为 `12.0`（`Contents/MacOS` 共 243 个文件、22 个 Mach-O 均已 ad-hoc 签名）；`Contents/Resources/Forterm.icns`（635,344 字节，SHA256 `f85007f94bb2c55a47258476aec01af12d979449f90a09f7033a693dd4c1e7db`）与 B24-2 R1 图标一致。
 - **本机应用同步**：本机 `/Applications/Forterm Studio.app` 未在运行，已完整替换同步为 `0.1.1`（`0.1.1.0`）并通过 `codesign --verify --deep --strict` 复核。
 - **原生 Mac 窗口与二次唤醒**（`native-check.py`）：`tooling/fixture-venv/bin/python tooling/native-check.py --app artifacts/studio-0.1.1-osx-arm64 --out ../test-results/studio/native-0.1.1` **13/13 全部通过**（退出码 0）。
-- **Windows CI**（`studio-windows.yml`，含从模拟旧版 `0.4.0-alpha.1` 安装包原地覆盖升级至 `0.1.1`）：待本次提交推送至 `origin/main` 后运行验证，通过后发布 GitHub 正式版 `studio-v0.1.1`（Latest Release）。
+- **Windows CI**（`studio-windows.yml`，含从模拟旧版 `0.4.0-alpha.1` 安装包原地覆盖升级至 `0.1.1`）：2026-12-29 提交推送（`deccc8e`）后，run `52478975409` 第一次运行即全部通过：执行的 1,133 项测试全部通过、52 项跳过、0 项失败，安装、覆盖升级、卸载和真窗口检查也都通过。已发布为 GitHub 正式版 `studio-v0.1.1`（Latest Release）。
 
 ## 产物
 

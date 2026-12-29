@@ -99,7 +99,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
                 yield return Do("终端", current.RecordHeader, current.RecordTerminalCommand);
                 if (current.CanIdle) yield return Do("终端", current.IdleHeader, current.ToggleIdleCommand);
                 yield return Do("终端", "滚动到底部", current.ScrollToBottomCommand);
-                yield return Do("终端", "清空显示（含回滚）", current.ClearTerminalCommand);
+                yield return Do("终端", "清空显示", current.ClearTerminalCommand);
                 foreach (var command in QuickCommands.Commands)
                     yield return new PaletteEntry("快速命令", command.Name, command.Preview, "", OnlyHere(() => current.RunQuickCommand.Execute(command)));
             }

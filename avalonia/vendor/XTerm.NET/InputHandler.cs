@@ -601,8 +601,12 @@ public partial class InputHandler
 
         // Any sequence between a print and a REP means there is no preceding character any more.
         // REP is the one exemption: the character IT prints becomes the preceding one.
+        // Forterm: neither a colour nor a mode moves the cursor from where CUP sent it (_sentHome).
+        var sentHome = _sentHome;
         if (command != CsiCommand.RepeatPrecedingCharacter)
             CancelRepeat();
+        if (command is CsiCommand.EraseInDisplay or CsiCommand.SelectGraphicRendition or CsiCommand.SetMode or CsiCommand.ResetMode)
+            _sentHome = sentHome;
 
         switch (command)
         {

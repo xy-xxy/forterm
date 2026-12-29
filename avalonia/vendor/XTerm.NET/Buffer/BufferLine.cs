@@ -1235,6 +1235,29 @@ public class BufferLine : IEnumerable<BufferCell>
     }
 
     /// <summary>
+    /// Forterm: whether anything of this line can be seen: text, a background or a line drawn on blanks, a
+    /// picture, a block. A row that continues the one above it counts too. Unlike <see cref="HasSnapshotContent"/>,
+    /// blanks that only carry a text colour, and marks, do not.
+    /// </summary>
+    internal bool HasVisibleContent()
+    {
+        if (_isWrapped || HasImages || HasSizedRuns)
+            return true;
+
+        var background = AttributeData.Default.GetBgColor();
+        for (var i = 0; i < _length; i++)
+        {
+            ref var cell = ref _cells[i];
+            if ((!cell.IsSpace() && !cell.IsEmpty()) || cell.ClusterId != Common.ClusterTable.None
+                || cell.Attributes.GetBgColor() != background || cell.Attributes.IsInverse()
+                || cell.Attributes.IsUnderline() || cell.Attributes.IsOverline() || cell.Attributes.IsStrikethrough())
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Refills this line in place, as if it had just been constructed with <paramref name="fillCell"/>.
     ///
     /// The cell array is reused rather than reallocated, which is the entire point: scrolling a full

@@ -35,6 +35,8 @@ public sealed partial class StudioTerminalControl : TerminalControl
         CopyFilter = PasteGuard.Copied;
         // A blinking cursor stays lit while it moves, or it could not be followed.
         SteadyCursorOnMove = true;
+        // "清空显示", clear, Ctrl+L, cls and reset empty the page; what was on it can be scrolled back to.
+        KeepScrollbackOnClear = true;
         // "会话记录" writes its file from the reader, not from the UI thread.
         OutputReceivedOnReadTask = true;
         Options = new TerminalOptions
@@ -186,7 +188,8 @@ public sealed partial class StudioTerminalControl : TerminalControl
     public (long, int, int, int, int, int) ContentStamp => templateApplied && Terminal is { } t
         ? (OutputWritten, t.Buffer.Lines.Length, t.Buffer.YBase + t.Buffer.Y, t.Cols, t.Rows, clears) : (-1, 0, 0, 0, 0, clears);
 
-    /// <summary>"清空显示（含回滚）".</summary>
+    /// <summary>"清空显示": the page is emptied and everything of this session stays above it, to scroll back to. Only what
+    /// is shown here changes; nothing is sent to the server.</summary>
     public new void ClearScreen() { clears++; base.ClearScreen(); }
 
     /// <summary>Selects the whole buffer (what the program printed, including scrollback).</summary>

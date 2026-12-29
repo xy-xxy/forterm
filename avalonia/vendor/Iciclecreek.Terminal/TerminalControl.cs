@@ -63,6 +63,15 @@ namespace Iciclecreek.Terminal
             set { _steadyCursorOnMove = value; if (_terminalView != null) _terminalView.SteadyCursorOnMove = value; }
         }
 
+        private bool _keepScrollbackOnClear;
+
+        /// <inheritdoc cref="TerminalView.KeepScrollbackOnClear"/>
+        public bool KeepScrollbackOnClear
+        {
+            get => _keepScrollbackOnClear;
+            set { _keepScrollbackOnClear = value; if (_terminalView != null) _terminalView.KeepScrollbackOnClear = value; }
+        }
+
         /// <inheritdoc cref="TerminalView.HighlightProvider"/>
         public Func<string, System.Collections.Generic.IReadOnlyList<TextHighlight>>? HighlightProvider
         {
@@ -936,6 +945,8 @@ namespace Iciclecreek.Terminal
                 _terminalView.CopyFilter = _copyFilter;
                 _terminalView.HighlightProvider = _highlightProvider;
                 _terminalView.SteadyCursorOnMove = _steadyCursorOnMove;
+                if (_keepScrollbackOnClear)
+                    _terminalView.KeepScrollbackOnClear = true;
                 _terminalView.PropertyChanged += OnTerminalViewPropertyChanged;
                 _terminalView.ProcessExited += OnTerminalViewProcessExited;
                 _terminalView.WritingMessage += OnTerminalViewWritingMessage;

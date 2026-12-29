@@ -360,6 +360,78 @@ public class TerminalBuffer
     }
 
     /// <summary>
+    /// Forterm: moves what is on the screen into the scrollback, down to the last row that shows anything, so
+    /// that clearing the screen does not lose it. The unused rows below stay out of the history.
+    /// </summary>
+    /// <remarks>
+    /// <para>The rows go the way of any line that scrolls off the top (<see cref="ScrollUp"/>), whatever margins a
+    /// program left behind. The cursor keeps its place on the screen, and so does the one DECSC saved: nothing
+    /// was printed, the screen is only about to be blank.</para>
+    /// <para>Does nothing on a screen without history: the alternate one, the status line, a scrollback of 0.</para>
+    /// </remarks>
+    internal void PushScreenToScrollback()
+    {
+        if (!_hasScrollback || _lines.MaxLength <= _rows)
+            return;
+
+        var count = 0;
+        for (var row = 0; row < _rows; row++)
+        {
+            var line = GetLine(_yBase + row);
+            if (line is null || !line.HasVisibleContent())
+                continue;
+
+            count = Math.Max(count, row + 1);
+            if (!HasMultiRowSizedRuns)
+                continue;
+
+            // A block hangs over rows of blank cells below its own; they go with it or it is torn.
+            foreach (var run in line.SizedRuns)
+                count = Math.Max(count, Math.Min(_rows, row + run.Rows));
+        }
+
+        if (count == 0)
+            return;
+
+        var saved = SavedCursorState.Y - _yBase;
+        var (top, bottom, left, right) = (_scrollTop, _scrollBottom, _scrollLeft, _scrollRight);
+        (_scrollTop, _scrollBottom, _scrollLeft, _scrollRight) = (0, _rows - 1, 0, _cols - 1);
+        try
+        {
+            ScrollUp(count);
+        }
+        finally
+        {
+            (_scrollTop, _scrollBottom, _scrollLeft, _scrollRight) = (top, bottom, left, right);
+        }
+        SavedCursorState.Y = saved + _yBase;
+    }
+
+    /// <summary>Forterm: see <see cref="FitRowsBelowCursor"/>. The terminal sets it with
+    /// <see cref="Terminal.KeepScrollbackOnClear"/> on the normal screen.</summary>
+    internal bool KeepsPageOnResize { get; set; }
+
+    /// <summary>
+    /// Forterm: takes the rows a new height needs, or no longer needs, from the blank ones below the cursor, as
+    /// xterm.js does. A page that was cleared has its history right above it: without this a taller window pulls
+    /// back what was just cleared, and a smaller one, once the history is full, pushes the prompt off the page.
+    /// A cursor on the last row leaves nothing to do, and the resize goes on as ever.
+    /// </summary>
+    private void FitRowsBelowCursor(int newCols, int newRows, BufferCell blank)
+    {
+        bool RoomBelow() => _lines.Length > _yBase + _y + 1 && _lines[_lines.Length - 1]?.HasVisibleContent() == false;
+
+        while (_lines.Length > _yBase + newRows && RoomBelow())
+            _lines.Pop();
+
+        if (newRows > _rows && RoomBelow())
+        {
+            while (_lines.Length < _yBase + newRows)
+                _lines.Push(new BufferLine(newCols, blank));
+        }
+    }
+
+    /// <summary>
     /// Scrolls the scrolling region down — reverse scrolling — with the same dispatch as
     /// <see cref="ScrollUp"/>: whole lines when the margins are full width, a column box when
     /// they are narrowed. Nothing reaches scrollback in either direction.
@@ -892,6 +964,9 @@ public class TerminalBuffer
                 _lines[i]?.Resize(newCols, nullCell, retainClippedCells: !ReflowOnResize && _hasScrollback);
             }
         }
+
+        if (KeepsPageOnResize)
+            FitRowsBelowCursor(newCols, newRows, nullCell);
 
         // Outside the "has lines" guard on purpose. A buffer built with zero rows -- which the
         // constructor allows -- could never be brought to life by a later resize while this sat

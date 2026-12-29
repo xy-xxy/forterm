@@ -30,6 +30,11 @@ public class TerminalOptions : ICloneable
     public bool ReflowOnResize { get; set; } = true;
 
     /// <summary>
+    /// Forterm: clearing the normal screen keeps what was on it. See <see cref="Terminal.KeepScrollbackOnClear"/>.
+    /// </summary>
+    public bool KeepScrollbackOnClear { get; set; }
+
+    /// <summary>
     /// Amount of scrollback in the terminal. 0 disables scrollback.
     /// </summary>
     /// <remarks>
@@ -457,6 +462,7 @@ public class TerminalOptions : ICloneable
         Cols = other.Cols;
         Rows = other.Rows;
         ReflowOnResize = other.ReflowOnResize;
+        KeepScrollbackOnClear = other.KeepScrollbackOnClear;
         Scrollback = other.Scrollback;
         TabStopWidth = other.TabStopWidth;
         BellSound = other.BellSound;
