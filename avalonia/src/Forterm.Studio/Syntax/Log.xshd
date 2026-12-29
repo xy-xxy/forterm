@@ -17,17 +17,17 @@
   <Color name="Bad"/>
   <RuleSet>
     <Rule color="Comment">^\s+at\ .*$|^\s+\.\.\.\ \d+\ more.*$</Rule>
-    <Rule color="Comment">\b\d{4}[-/]\d{2}[-/]\d{2}([T\ ]\d{2}:\d{2}:\d{2}([.,]\d+)?(Z|\ ?[+-]\d{2}:?\d{2})?)?|\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\ +\d{1,2}\ \d{2}:\d{2}:\d{2}\b|\[\d{2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2}[^\]]*\]|\b\d{2}:\d{2}:\d{2}([.,]\d+)?\b</Rule>
+    <Rule color="Type">\b\d{4}[-/.]\d{2}[-/.]\d{2}([T\ ]\d{2}:\d{2}:\d{2}([.,]\d{1,9})?(Z|\ ?[+-]\d{2}:?\d{2})?)?|\b((Mon|Tue|Wed|Thu|Fri|Sat|Sun)\ )?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\ {1,2}\d{1,2}\ \d{2}:\d{2}:\d{2}([.,]\d{1,9})?(\ \d{4})?\b|\[\d{2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2}[^\]]{0,40}\]|^\[\ {0,12}\d{1,12}\.\d{1,9}\]|\b\d{2}:\d{2}:\d{2}([.,]\d{1,9})?\b</Rule>
     <Rule color="Bad">\b(FATAL|ERROR|ERR|SEVERE|CRITICAL|CRIT|ALERT|EMERG|PANIC|FAILED|FAILURE|Failed|failed|failure|error|fatal|denied|refused|timeout|timed\ out|Traceback|panic)\b|(?&lt;![\w.$])[\w.$]{1,200}(Exception|Error)\b|错误|失败|拒绝|超时</Rule>
     <Rule color="Warning">\b(WARN|WARNING|Warning|warning|warn|deprecated)\b|警告</Rule>
     <Rule color="Good">\b(OK|SUCCESS|success|succeeded|started|Started|Accepted|accepted|connected|listening)\b|成功</Rule>
     <Rule color="Key">\b(INFO|NOTICE|info|notice)\b</Rule>
-    <Rule color="Comment">\b(DEBUG|TRACE|VERBOSE|debug|trace)\b</Rule>
+    <Rule color="Heading">\b(DEBUG|TRACE|VERBOSE|debug|trace)\b</Rule>
     <Rule color="Keyword">\b(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b</Rule>
     <Span color="String"><Begin>&quot;</Begin><End>&quot;</End><RuleSet><Span begin="\\" end="."/></RuleSet></Span>
     <Rule color="Function">\b[a-z][a-z0-9+.-]{1,10}://[^\s&quot;\&#x27;&lt;&gt;)]+</Rule>
     <Rule color="Constant">\b(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}(:\d{1,5}|/\d{1,2})?\b</Rule>
-    <Rule color="Type">\[[\w.:/@-]{1,60}\]</Rule>
+    <Rule color="Type">\[(?!(\w{1,30}:)?((?i)FATAL|ERROR|ERR|SEVERE|CRITICAL|CRIT|ALERT|EMERG|PANIC|FAILED|FAILURE|WARN|WARNING|INFO|NOTICE|DEBUG|TRACE|VERBOSE)\])[\w.:/@-]{1,60}\]</Rule>
     <Rule color="Key">(?&lt;![\w.-])[A-Za-z_][\w.-]{0,80}(?==)</Rule>
     <Rule color="Number">\b(0[xX][0-9a-fA-F]+|\d+(\.\d+)?([eE][+-]?\d+)?)\b</Rule>
   </RuleSet>

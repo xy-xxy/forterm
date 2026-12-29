@@ -66,7 +66,7 @@ Studio 测试全套这次没有在本机重跑。`0.4.0-alpha.38` 的结果是�
 - **Windows ZIP 与安装包核验**：ZIP 共 290 个文件（0 个 `.pdb`，顶层前缀 `Forterm-Studio-0.1.0/`），与 `studio-0.1.0-win-x64` 发布目录加 `licenses/` 逐字节一致；NSIS 安装包（290 个文件，安装大小 `121,941 KB`）经 `makensis` 零警告生成，文件属性版本为 `0.1.0.0`；三个 `0.1.0` 发布包及冻结的 Electron `0.1.7` 发布包（`SHA256SUMS-0.1.7.txt`）均通过 `shasum -a 256 -c` 核验。
 - **DMG 核验与本机应用同步**：`hdiutil verify` 通过；只读挂载后 `codesign --verify --deep --strict` 通过；`Contents/Info.plist` 中 `CFBundleShortVersionString` 为 `0.1.0`、`CFBundleVersion` 为 `0.1.0.0`、`CFBundleIconFile` 为 `Forterm.icns`、`LSMinimumSystemVersion` 为 `12.0`（`Contents/MacOS` 共 243 个文件、22 个 Mach-O 已 ad-hoc 签名）；`Contents/Resources/Forterm.icns`（635,344 字节，SHA256 `f85007f94bb2c55a47258476aec01af12d979449f90a09f7033a693dd4c1e7db`）与 B24-2 R1 图标一致；本机 `/Applications/Forterm Studio.app` 未在运行，已完整替换同步至 `0.1.0` 并通过 `codesign --verify --deep --strict` 复核。
 - **原生 Mac 窗口与二次唤醒**（`native-check.py`）：`tooling/fixture-venv/bin/python tooling/native-check.py --app artifacts/studio-0.1.0-osx-arm64 --out ../test-results/studio/native-0.1.0` **13/13 全部通过**（退出码 0）。
-- **Windows CI**（`studio-windows.yml`，含从模拟旧版 `0.4.0-alpha.1` 安装包原地覆盖升级至 `0.1.0`）：待本次提交推送至 `origin/main` 后运行验证，通过后发布 GitHub 正式版 `studio-v0.1.0`（Latest Release）。
+- **Windows CI**（`studio-windows.yml`，含从模拟旧版 `0.4.0-alpha.1` 安装包原地覆盖升级至 `0.1.0`）：2026-12-28 提交推送（`ee3e7b2`）后，run `52278952289` 第一次运行即全部通过：执行的 988 项测试全部通过、46 项跳过、0 项失败，安装、覆盖升级、卸载和真窗口检查也都通过。已发布为 GitHub 正式版 `studio-v0.1.0`（Latest Release）。
 
 ## 产物
 

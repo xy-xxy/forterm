@@ -33,6 +33,9 @@ public interface IStudioInteraction
     /// <summary>Several local files (upload); empty when cancelled.</summary>
     Task<string[]> PickOpenFilesAsync(string title);
     Task<string?> PickFolderAsync(string title);
+    /// <summary>A program of this computer: an .exe on Windows; on macOS an application (.app) or an executable file. Null when
+    /// cancelled.</summary>
+    Task<string?> PickProgramAsync(string title);
     Task<string?> PickSaveFileAsync(string title, string suggestedName);
     Task CopyTextAsync(string text);
 

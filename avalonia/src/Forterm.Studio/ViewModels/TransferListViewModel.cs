@@ -202,7 +202,9 @@ public sealed class TransferListViewModel : ObservableObject, IDisposable
     public ICommand ShowDownloadsCommand { get; }
     public ICommand ClearFinishedCommand { get; }
 
-    public void Register(Guid id, TransferKind kind) { lock (kinds) kinds[id] = kind; OnChanged(); }
+    /// <param name="told">Whoever queued it says how it ended: it is left out of <see cref="BatchEnded"/>.</param>
+    public void Register(Guid id, TransferKind kind, bool told = false) { lock (kinds) { kinds[id] = kind; if (told) apart.Add(id); } OnChanged(); }
+    readonly HashSet<Guid> apart = new();
 
     /// <summary>Queue changes arrive on the worker thread; coalesce onto the UI thread.</summary>
     void OnChanged()
@@ -217,7 +219,7 @@ public sealed class TransferListViewModel : ObservableObject, IDisposable
 
     void FollowBatch()
     {
-        foreach (var i in items.Values.Where(i => i.IsActive)) batch.Add(i.Id);
+        lock (kinds) foreach (var i in items.Values.Where(i => i.IsActive && !apart.Contains(i.Id))) batch.Add(i.Id);
         if (batch.Count == 0 || HasActive) return;
         var ended = items.Values.Where(i => batch.Contains(i.Id)).ToList();
         batch.Clear();

@@ -34,10 +34,10 @@ public static partial class EditorSyntax
     public static readonly EditorLanguage[] All =
     [
         Plain,
-        Own("Shell", "Shell", ".sh .bash .zsh .ksh .profile .bashrc .zshrc .bash_profile .bash_aliases .zprofile .command .install", ".bashrc .zshrc .profile .bash_profile .bash_login .bash_logout .bash_aliases .zprofile .zshenv .zlogin profile bashrc bash.bashrc zshrc environment rc.local"),
+        Own("Shell", "Shell", ".sh .bash .zsh .ksh .csh .tcsh .fish .ash .bats .profile .bashrc .zshrc .kshrc .cshrc .tcshrc .bash_profile .bash_aliases .zprofile .command .install", ".bashrc .zshrc .kshrc .cshrc .tcshrc .profile .bash_profile .bash_login .bash_logout .bash_aliases .zprofile .zshenv .zlogin .login .logout profile bashrc bash.bashrc zshrc csh.cshrc csh.login csh.logout environment rc.local"),
         Own("YAML", "YAML", ".yml .yaml", ".clang-format .yamllint"),
         Own("Json", "JSON", ".json .jsonc .json5 .jsonl .ndjson .webmanifest .geojson", "composer.lock .babelrc .eslintrc .prettierrc"),
-        Own("INI", "INI / 配置", ".ini .conf .cnf .cfg .properties .env .service .socket .timer .target .mount .desktop .repo .network .netdev .rules .editorconfig .gitconfig .npmrc .inf .reg .sysctl", ".env .gitconfig .editorconfig .npmrc .wgetrc .curlrc my.cnf config sshd_config ssh_config sudoers fstab resolv.conf nsswitch.conf login.defs redis.conf php.ini supervisord.conf"),
+        Own("INI", "INI / 配置", ".ini .conf .cnf .cfg .properties .env .service .socket .timer .target .mount .desktop .repo .network .netdev .rules .editorconfig .gitconfig .npmrc .inf .reg .sysctl .ks .vim", ".env .gitconfig .editorconfig .npmrc .wgetrc .curlrc my.cnf config sshd_config ssh_config sudoers fstab resolv.conf nsswitch.conf login.defs redis.conf php.ini supervisord.conf .vimrc _vimrc vimrc tmux.conf .tmux.conf .inputrc inputrc .screenrc screenrc .htaccess limits.conf sysctl.conf chrony.conf keepalived.conf haproxy.cfg"),
         Own("TOML", "TOML", ".toml", "Cargo.lock Pipfile"),
         Own("Nginx", "Nginx", ".nginx .vhost", "nginx.conf mime.types fastcgi_params fastcgi.conf proxy_params uwsgi_params"),
         Own("Dockerfile", "Dockerfile", ".dockerfile", "Dockerfile Containerfile"),
@@ -67,7 +67,7 @@ public static partial class EditorSyntax
 
     public static EditorLanguage Find(string id) => All.FirstOrDefault(l => l.Id == id) ?? Plain;
 
-    /// <summary>By name, then by where it lies, then by extension, then by its first line.</summary>
+    /// <summary>By name, then by where it lies, then by extension, then by its first line, then by what its first lines look like.</summary>
     public static EditorLanguage Detect(string path, string text)
     {
         string name = path[(path.LastIndexOf('/') + 1)..], lower = name.ToLowerInvariant(), directory = path.Length > name.Length ? path[..^name.Length].ToLowerInvariant() : "/";
@@ -80,8 +80,12 @@ public static partial class EditorSyntax
         if (dot >= 0 && All.FirstOrDefault(l => l.Extensions.Contains(kept[dot..])) is { } byExtension) return byExtension;
         string first = FirstLine(text);
         if (first.StartsWith("#!", StringComparison.Ordinal))
-            foreach (var (word, id) in new[] { ("python", "Python"), ("node", "JavaScript"), ("perl", "Perl"), ("ruby", "Ruby"), ("php", "PHP"), ("lua", "Lua"), ("pwsh", "PowerShell"), ("make", "Makefile"), ("sh", "Shell") })
-                if (first.Contains(word, StringComparison.Ordinal)) return Find(id);
+        {
+            string program = Interpreter(first);
+            // "sh" is also bash, zsh, ksh, csh, tcsh, fish, dash and ash; awk is close enough to a shell.
+            foreach (var (word, id) in new[] { ("python", "Python"), ("node", "JavaScript"), ("perl", "Perl"), ("ruby", "Ruby"), ("php", "PHP"), ("lua", "Lua"), ("pwsh", "PowerShell"), ("make", "Makefile"), ("sh", "Shell"), ("awk", "Shell"), ("bats", "Shell") })
+                if (program.Contains(word, StringComparison.Ordinal)) return Find(id);
+        }
         if (first.StartsWith("<?xml", StringComparison.Ordinal)) return Find("XML");
         if (first.StartsWith("<!doctype html", StringComparison.OrdinalIgnoreCase) || first.StartsWith("<html", StringComparison.OrdinalIgnoreCase)) return Find("HTML");
         if (first.StartsWith("<?php", StringComparison.Ordinal)) return Find("PHP");
@@ -90,8 +94,47 @@ public static partial class EditorSyntax
         if (first.StartsWith("diff --git", StringComparison.Ordinal) || first.StartsWith("--- a/", StringComparison.Ordinal)) return Find("Patch");
         if (directory.Contains("/log/") || directory.Contains("/logs/")) return Find("Log");
         if (directory.StartsWith("/etc/", StringComparison.Ordinal) && dot < 0) return Find("INI");
-        return Plain;
+        return LooksLike(text);
     }
+
+    /// <summary>"/usr/bin/env -S bash -e" → "bash": what a script is run with, not the directories it lies in.</summary>
+    static string Interpreter(string first)
+    {
+        var words = first[2..].Split(' ', '\t').Where(w => w.Length > 0).ToArray();
+        string Name(string path) => path[(path.LastIndexOf('/') + 1)..].ToLowerInvariant();
+        if (words.Length == 0) return "";
+        return Name(words[0]) != "env" ? Name(words[0]) : Name(words.Skip(1).FirstOrDefault(w => w[0] != '-' && !w.Contains('=')) ?? "");
+    }
+
+    /// <summary>A file whose name says nothing: scripts and settings are recognised by their first lines.</summary>
+    static EditorLanguage LooksLike(string text)
+    {
+        int sections = 0, settings = 0, shell = 0, lines = 0;
+        foreach (string line in FirstLines(text))
+        {
+            if (line.StartsWith("#version=", StringComparison.Ordinal) || KickstartPart().IsMatch(line)) return Find("INI");
+            if (line[0] is '#' or ';') continue;
+            lines++;
+            if (ShellExport().IsMatch(line)) return Find("Shell");
+            if (ShellWord().IsMatch(line)) shell++;
+            else if (Section().IsMatch(line)) sections++;
+            else if (Setting().IsMatch(line)) settings++;
+        }
+        if (shell >= 2) return Find("Shell");
+        // Most of it, so that a text with one "a = b" in it stays a text.
+        return sections > 0 && sections + settings >= 2 || settings > 0 && settings * 2 > lines ? Find("INI") : Plain;
+    }
+
+    [GeneratedRegex(@"^%(packages|post|pre|preun|postun|pre-install|addon|anaconda|include|ksappend)(\s|$)", RegexOptions.CultureInvariant)]
+    private static partial Regex KickstartPart();
+    [GeneratedRegex(@"^(export\s{1,20}[A-Za-z_]\w{0,100}(=|\s|$)|setenv\s{1,20}[A-Za-z_]\w{0,100}(\s|$)|(function\s{1,20})?[A-Za-z_][\w-]{0,100}\s{0,20}\(\)\s{0,20}(\{|$))", RegexOptions.CultureInvariant)]
+    private static partial Regex ShellExport();
+    [GeneratedRegex(@"^((if|elif|while|until)\s{1,20}(\[|\(|!|test\s|command\s|grep\s)|(then|do|fi|done|esac|endif|endsw)(\s|;|$)|for\s{1,20}\w{1,100}\s{1,20}in\s|foreach\s|case\s.{1,200}\sin$|(alias|source|echo|unset|umask|ulimit|cd|exec|eval|exit|local|readonly|set\s[-+][a-z])(\s|$)|\.\s{1,20}[/~$])", RegexOptions.CultureInvariant)]
+    private static partial Regex ShellWord();
+    [GeneratedRegex(@"^\[[^\[\]]{1,200}\]$", RegexOptions.CultureInvariant)]
+    private static partial Regex Section();
+    [GeneratedRegex(@"^[A-Za-z_][\w./-]{0,100}(\[[^\]]{0,100}\])?\s{0,40}=(?!=)", RegexOptions.CultureInvariant)]
+    private static partial Regex Setting();
 
     /// <summary>What a choice made for this file is kept under: its extension, or its whole name when it has none.</summary>
     static string KindOf(string path)
@@ -136,12 +179,11 @@ public static partial class EditorSyntax
     [GeneratedRegex(@"([._-]\d{4}-?\d{2}-?\d{2}([._-]?\d{2,6})?|\.\d{1,3})$", RegexOptions.CultureInvariant)]
     private static partial Regex KeptDate();
 
-    static string FirstLine(string text)
-    {
-        foreach (string line in text.AsSpan(0, Math.Min(text.Length, 4096)).ToString().Split('\n').Take(20))
-            if (line.Trim() is { Length: > 0 } found) return found;
-        return "";
-    }
+    static string FirstLine(string text) => FirstLines(text).FirstOrDefault() ?? "";
+
+    /// <summary>The first lines with something in them, trimmed: at most 20, within the first 4 KiB.</summary>
+    static IEnumerable<string> FirstLines(string text) =>
+        text[..Math.Min(text.Length, 4096)].Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).Take(20);
 
     public static bool TooLong(string text)
     {
@@ -172,14 +214,20 @@ public static partial class EditorSyntax
         return Readable(color, P(palette.Foreground), P(palette.Background));
     }
 
+    /// <summary>A colour on the way from one to another: 0 = the first, 1 = the second.</summary>
+    public static Color Between(Color from, Color to, double share)
+    {
+        byte Mix(byte a, byte b) => (byte)Math.Round(a + (b - a) * share);
+        return Color.FromRgb(Mix(from.R, to.R), Mix(from.G, to.G), Mix(from.B, to.B));
+    }
+
     /// <summary>Moves a colour towards black or white — away from the background — until it can be read.</summary>
     public static Color Readable(Color color, Color foreground, Color background, double least = LeastContrast)
     {
         var target = TerminalSchemes.Contrast(Colors.White, background) >= TerminalSchemes.Contrast(Colors.Black, background) ? Colors.White : Colors.Black;
         for (double share = 0; share <= 1; share += 0.05)
         {
-            byte Mix(byte a, byte b) => (byte)Math.Round(a + (b - a) * share);
-            var mixed = Color.FromRgb(Mix(color.R, target.R), Mix(color.G, target.G), Mix(color.B, target.B));
+            var mixed = Between(color, target, share);
             if (TerminalSchemes.Contrast(mixed, background) >= least) return mixed;
         }
         return foreground;

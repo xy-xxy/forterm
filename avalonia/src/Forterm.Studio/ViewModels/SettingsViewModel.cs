@@ -166,10 +166,11 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         new("protect", "terminal", "会话保护", "会话保护 心跳 保活 重连"),
         new("highlight", "highlight", "自定义高亮", "自定义高亮 高亮 规则 正则 关键字 颜色"),
         new("quick", "quick", "快速命令", "快速命令 常用命令 片段 脚本"),
+        new("edopen", "editor", "默认打开文件方式", "打开文件 打开方式 默认 外部编辑器 vscode VS Code idea IntelliJ notepad++ 记事本 文本编辑 sublime cursor 自定义 程序 自动回传"),
         new("edfont", "editor", "编辑器字体和字号", "编辑器 字体 字号 大小"),
         new("edwrap", "editor", "自动换行", "编辑器 自动换行 折行"),
         new("edindent", "editor", "缩进", "编辑器 缩进 制表符 Tab 空格"),
-        new("edshow", "editor", "显示", "编辑器 行号 空白 空格 制表符 显示"),
+        new("edshow", "editor", "显示", "编辑器 行号 缩进参考线 缩进线 空白 空格 制表符 显示"),
         new("edcolour", "editor", "关键字颜色", "编辑器 关键字 颜色 着色 高亮 语言"),
         new("fsort", "files", "排序", "文件 排序 名称 大小 时间 类型"),
         new("fhidden", "files", "隐藏文件", "文件 隐藏 点开头"),
@@ -263,6 +264,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         if (quickStore != null) quickStore.Changed += OnQuickChanged;
         OnQuickChanged();
         EditorFonts = new[] { SameAsTerminal }.Concat(monospace).Concat(Missing(prefs.EditorFont, monospace)).ToArray();
+        ChooseEditorCommand = new AsyncCommand(ChooseEditorAsync, e => { openerRefused = "没有使用这个程序：" + WorkspaceViewModel.Short(e.Message); RaiseOpener(); });
         ForgetLanguagesCommand = new RelayCommand(() => Commit(p0 => p0 with { EditorLanguages = null }));
         ChooseDownloadFolderCommand = new AsyncCommand(async () => { if (interaction != null && await interaction.PickFolderAsync("选择默认下载目录") is { } folder) Commit(p0 => p0 with { DownloadFolder = folder }); });
         DesktopDownloadCommand = new RelayCommand(() => Commit(p0 => p0 with { DownloadFolder = "" }));
@@ -635,6 +637,78 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         set { if (value != null) Commit(p0 => p0 with { LocalTerminalType = value == DefaultTermChoice ? "" : value }); }
     }
 
+    // 编辑器: "默认打开文件方式"
+    string[] openerIds = [], openers = [];
+    string openerText = "", openerRefused = "";
+    bool openerBad;
+    (string, string)? openerAsked;
+
+    /// <summary>The built-in editor, those found on this computer (and the chosen one when it was not), and "自定义程序". The same
+    /// list as long as nothing changes: a ComboBox writes its choice back when it gets another.</summary>
+    public string[] Openers => openers;
+    public string? Opener
+    {
+        get => Array.IndexOf(openerIds, prefs.FileOpener) is >= 0 and var at ? openers[at] : null;
+        set
+        {
+            if (value == null || Array.IndexOf(openers, value) is not (>= 0 and var at) || openerIds[at] == prefs.FileOpener) return;
+            openerRefused = "";
+            Commit(p0 => p0 with { FileOpener = openerIds[at] });
+        }
+    }
+    /// <summary>What a double click will start, or why nothing can be started.</summary>
+    public string OpenerText => openerRefused.Length > 0 ? openerRefused : openerText;
+    public bool OpenerIsBad => openerRefused.Length > 0 || openerBad;
+    public bool HasOpenerText => OpenerText.Length > 0;
+    public ICommand ChooseEditorCommand { get; }
+    public bool CanChooseEditor => interaction != null;
+
+    async Task ChooseEditorAsync()
+    {
+        if (interaction == null || await interaction.PickProgramAsync("选择打开文件的程序") is not { } program) return;
+        openerRefused = ExternalEditors.CustomProblem(program, OperatingSystem.IsWindows()) is { } why ? "没有使用这个程序：" + why
+            : (new StudioPreferences { CustomEditorPath = program }).Validated().CustomEditorPath != program ? "没有使用这个程序：路径不完整、含控制字符，或超过 1024 个字符" : "";
+        if (openerRefused.Length > 0) { RaiseOpener(); return; }
+        Commit(p0 => p0 with { FileOpener = ExternalEditors.Custom, CustomEditorPath = program });
+    }
+
+    void ListOpeners(bool looked)
+    {
+        var ids = new List<string> { ExternalEditors.BuiltIn };
+        ids.AddRange(ExternalEditors.Known.Select(k => k.Id).Where(id => id == prefs.FileOpener || ExternalEditors.Found.Any(f => f.Id == id)));
+        ids.Add(ExternalEditors.Custom);
+        var titles = ids.Select(id => ExternalEditors.Title(id) + (looked && id is not (ExternalEditors.BuiltIn or ExternalEditors.Custom) && ExternalEditors.Found.All(f => f.Id != id) ? "（未安装）" : "")).ToArray();
+        if (titles.SequenceEqual(openers)) return;
+        (openerIds, openers) = (ids.ToArray(), titles);
+        Raise(nameof(Openers));
+    }
+
+    void RaiseOpener() { foreach (string name in new[] { nameof(Opener), nameof(OpenerText), nameof(OpenerIsBad), nameof(HasOpenerText) }) Raise(name); }
+
+    /// <summary>Which editors there are, and whether the chosen one is: not on the UI thread, as for the download folder.</summary>
+    async void LookForEditors()
+    {
+        var asked = (prefs.FileOpener, prefs.CustomEditorPath);
+        if (asked == openerAsked) return;
+        openerAsked = asked;
+        (openerText, openerBad) = ("", false);
+        ListOpeners(looked: ExternalEditors.Found.Count > 0);
+        RaiseOpener();
+        await ExternalEditors.LookAsync();
+        var (id, custom) = asked;
+        string text = "";
+        bool bad = false;
+        if (id != ExternalEditors.BuiltIn)
+        {
+            try { text = "将使用 " + (await ExternalEditors.ResolveAsync(id, custom)).Program; }
+            catch (IOException e) { (text, bad) = (e.Message + (id == ExternalEditors.Custom ? custom.Length == 0 ? "，请点“选择程序…”" : "" : "，请先安装它，或选择其他方式"), true); }
+        }
+        if (asked != openerAsked) return;
+        (openerText, openerBad) = (text, bad);
+        ListOpeners(looked: true);
+        RaiseOpener();
+    }
+
     // 编辑器
     public const string SameAsTerminal = "与终端相同";
     public string[] EditorFonts { get; }
@@ -647,6 +721,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     public bool EditorWrap { get => prefs.EditorWrap; set => Commit(p0 => p0 with { EditorWrap = value }); }
     public bool EditorWhitespace { get => prefs.EditorWhitespace; set => Commit(p0 => p0 with { EditorWhitespace = value }); }
     public bool EditorLineNumbers { get => prefs.EditorLineNumbers; set => Commit(p0 => p0 with { EditorLineNumbers = value }); }
+    public bool EditorIndentGuides { get => prefs.EditorIndentGuides; set => Commit(p0 => p0 with { EditorIndentGuides = value }); }
     public bool EditorColours { get => prefs.EditorColours; set => Commit(p0 => p0 with { EditorColours = value }); }
     public bool EditorSpaces { get => prefs.EditorSpaces; set => Commit(p0 => p0 with { EditorSpaces = value }); }
     /// <summary>The same list as long as the window is open: a ComboBox writes its choice back when it gets another.</summary>
@@ -966,13 +1041,14 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
             nameof(LocalShellArgsInvalid), nameof(LocalTerminalType), nameof(CursorStyle), nameof(CursorBlink), nameof(Scrollback), nameof(RightClick),
             nameof(ConfirmPaste), nameof(CopyOnSelect), nameof(TerminalHints), nameof(RememberCommands), nameof(HistoryText), nameof(Highlight),
             nameof(IdleKeepAlive), nameof(IdleMinutes), nameof(IdleInput), nameof(IdleInputNote), nameof(IdleHours), nameof(IdleFullScreen),
-            nameof(EditorFont), nameof(EditorFontSize), nameof(EditorWrap), nameof(EditorWhitespace), nameof(EditorLineNumbers), nameof(EditorColours), nameof(EditorSpaces), nameof(EditorTab), nameof(HasLanguages), nameof(LanguagesText),
+            nameof(Opener), nameof(OpenerText), nameof(OpenerIsBad), nameof(HasOpenerText), nameof(EditorFont), nameof(EditorFontSize), nameof(EditorWrap), nameof(EditorWhitespace), nameof(EditorLineNumbers), nameof(EditorIndentGuides), nameof(EditorColours), nameof(EditorSpaces), nameof(EditorTab), nameof(HasLanguages), nameof(LanguagesText),
             nameof(FileSort), nameof(FileSortDescending), nameof(ShowHiddenFiles), nameof(FileDetails), nameof(NotifyTransfers), nameof(HasDownloadFolder), nameof(DownloadFolderText),
             nameof(HasBackgroundImage), nameof(BackgroundPercent), nameof(BackgroundPercentText), nameof(ClearShowsSlider), nameof(ClearWindow), nameof(ClearWindowBlur), nameof(ClearWithPicture), nameof(OpacityPercent), nameof(OpacityText), nameof(TabPosition), nameof(TabRender), nameof(LockChoice), nameof(LockAtStart), nameof(LockKeys),
             nameof(OpenFiles), nameof(OpenMonitor), nameof(DiskWarning), nameof(DiskDanger), nameof(CpuWarning), nameof(CpuDanger), nameof(MemoryWarning), nameof(MemoryDanger), nameof(LoadWarning), nameof(LoadDanger), nameof(LimitsText), nameof(LimitsChanged), nameof(KeysChanged),
         }) Raise(name);
         foreach (var k in Keys) k.Sync(k == capturing, k.Error);
         LookForFolder();
+        LookForEditors();
         SyncRules();
     }
 }

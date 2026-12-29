@@ -15,6 +15,9 @@ public sealed partial class WorkspaceViewModel
     public ICommand NewFolderCommand { get; private set; } = null!;
     public ICommand DownloadCommand { get; private set; } = null!;
     public ICommand CopyPathCommand { get; private set; } = null!;
+    public ICommand CopyDirectoryPathCommand { get; private set; } = null!;
+    public ICommand BeginEditPathCommand { get; private set; } = null!;
+    public ICommand SubmitPathCommand { get; private set; } = null!;
     public ICommand CopyNameCommand { get; private set; } = null!;
     public ICommand CdToTerminalCommand { get; private set; } = null!;
     public ICommand NewTerminalHereCommand { get; private set; } = null!;
@@ -24,6 +27,10 @@ public sealed partial class WorkspaceViewModel
     public ICommand NavigateRootCommand { get; private set; } = null!;
     public ICommand EnterDirectoryCommand { get; private set; } = null!;
     public ICommand OpenEditorCommand { get; private set; } = null!;
+    /// <summary>A double click or Enter on a file: opened as the settings say ("默认打开文件方式").</summary>
+    public ICommand OpenFileCommand { get; private set; } = null!;
+    /// <summary>"打开方式": the parameter is one of <see cref="ExternalEditors"/>.</summary>
+    public ICommand OpenWithCommand { get; private set; } = null!;
     public ICommand PermissionsCommand { get; private set; } = null!;
     public ICommand CompressCommand { get; private set; } = null!;
     public ICommand DownloadToDesktopCommand { get; private set; } = null!;
@@ -43,6 +50,10 @@ public sealed partial class WorkspaceViewModel
         NewFolderCommand = Command(() => CreateAsync(folder: true));
         DownloadCommand = Command(DownloadAsync);
         CopyPathCommand = new AsyncCommand(() => CopyAsync(selectedNode?.Path ?? CurrentDirectory, "路径"), Report);
+        CopyDirectoryPathCommand = new AsyncCommand(() => CopyAsync(CurrentDirectory, "路径"), Report);
+        BeginEditPathCommand = new RelayCommand(BeginEditPath);
+        // Not single-flight: another path takes the place of the one that is still being looked for.
+        SubmitPathCommand = new RelayCommand(() => _ = SubmitPathAsync());
         CopyNameCommand = new AsyncCommand(() => CopyAsync(selectedNode?.Name ?? "", "文件名"), Report);
         CdToTerminalCommand = new AsyncCommand(CdToTerminalAsync, Report);
         NewTerminalHereCommand = new AsyncCommand(NewTerminalHereAsync, Report);
@@ -52,6 +63,13 @@ public sealed partial class WorkspaceViewModel
         NavigateRootCommand = new RelayCommand(() => _ = NavigateAsync(rootPath));
         EnterDirectoryCommand = new AsyncCommand(EnterDirectoryAsync, Report);
         OpenEditorCommand = Command(async () => { if (selectedNode is { IsFile: true } node) await OpenEditorAsync(node); else FileNotice = "请选择一个文件"; });
+        OpenFileCommand = Command(() => OpenSelectedAsync(Appearance.Current.FileOpener));
+        // Not single-flight: another file, or another editor, while one is still being downloaded.
+        OpenWithCommand = new RelayCommand(async p =>
+        {
+            try { if (actions == null) FileNotice = "文件通道不可用"; else if (p is string id) await OpenSelectedAsync(id); }
+            catch (Exception e) { Report(e); }
+        });
         PermissionsCommand = Command(ChangePermissionsAsync);
         CompressCommand = Command(async () =>
         {
@@ -333,6 +351,7 @@ public sealed partial class WorkspaceViewModel
     async Task NavigateAsync(string path, bool follow = false)
     {
         if (follow && fileMenuOpen) { deferredFollow = path; return; }
+        if (follow && jump != null) return; // the user is on the way to a path they typed
         if (path == rootPath) { SelectNothing(); return; }
         int mine = ++navigation;
         var before = selectedNode;
@@ -342,6 +361,204 @@ public sealed partial class WorkspaceViewModel
         if (follow && fileMenuOpen) { deferredFollow = path; return; }
         SelectedNode = node;
     }
+
+    // ---------- path bar: a whole path, typed or pasted ----------
+
+    /// <summary>A path the user asked for and that is being looked for. It ends when another one, or a cancel, takes its place.
+    /// List, turn and before are how things were when it set out: who lists, and where the user was.</summary>
+    sealed class PathJump(string text, DirectoryLister list, int turn, string? before, CancellationToken lifetime)
+    {
+        readonly CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+        bool ended;
+        public string Text => text;
+        public DirectoryLister List => list;
+        public int Turn => turn;
+        public string? Before => before;
+
+        /// <summary>Waits for an answer of the server until the jump ends. Only the waiting is given up, never the request: one
+        /// that is broken off stops an FTP connection for good, and leaves root's command half read.</summary>
+        public async Task<T> For<T>(Task<T> answer)
+        {
+            // Nobody may be left to hear that it failed.
+            _ = answer.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return await answer.WaitAsync(stop.Token);
+        }
+
+        public void End()
+        {
+            if (ended) return;
+            ended = true;
+            stop.Cancel();
+            stop.Dispose();
+        }
+    }
+    PathJump? jump;
+    bool editingPath;
+    string pathInput = "", pathRefusal = "";
+
+    /// <summary>The path bar is a field for a path instead of the steps of the current one.</summary>
+    public bool IsEditingPath { get => editingPath; private set => Set(ref editingPath, value); }
+    /// <summary>What the user types there. Only they (and the beginning of an edit) change it, never the shell's directory.</summary>
+    public string PathInput { get => pathInput; set => Set(ref pathInput, value ?? ""); }
+    public bool CanEditPath => HasFiles || NeedsDirectory;
+    /// <summary>There is a current directory. Before the user has named one, "/" only stands for it.</summary>
+    public bool CanCopyDirectoryPath => HasFiles && !NeedsDirectory;
+    /// <summary>A typed path is being looked for on the server.</summary>
+    public bool IsGoingToPath => jump != null;
+    /// <summary>A typed path was reached (true: its row is selected), or refused after asking the server; and whether the
+    /// field holds something else by now, because the user has gone on typing.</summary>
+    public event Action<bool, bool>? PathJumped;
+
+    void BeginEditPath()
+    {
+        if (!CanEditPath || IsEditingPath) return;
+        PathInput = NeedsDirectory ? "/" : CurrentDirectory;
+        IsEditingPath = true;
+    }
+
+    /// <summary>Back to the steps; a path that is still being looked for is not gone to.</summary>
+    public void CancelEditPath()
+    {
+        TakeJump(null);
+        IsEditingPath = false;
+    }
+
+    /// <summary>Another jump, or none, takes the place of the one under way. It is there before the last one is told to
+    /// end: what waited for that one may go on at once.</summary>
+    void TakeJump(PathJump? next)
+    {
+        var last = jump;
+        jump = next;
+        last?.End();
+    }
+
+    Task SubmitPathAsync() => GoToPathAsync(PathInput);
+
+    /// <summary>The path cannot be gone to: said below the tree, and the field stays for correcting it.</summary>
+    void RefusePath(string why) => FileNotice = pathRefusal = why;
+
+    /// <summary>Shows a typed absolute path in the tree: a directory is opened and selected, a file or link is selected in its
+    /// directory. Links are never followed on the way, so ".." is refused: what it means after one, only the server knows.
+    /// Whatever stops it, the selection stays where it was.</summary>
+    internal async Task GoToPathAsync(string? rawPath)
+    {
+        string text = (rawPath ?? "").Trim();
+        if (text.Length == 0) { CancelEditPath(); return; }
+        if (jump?.Text == text) return;
+        if (RootWaits()) { pathRefusal = FileNotice; return; }
+        if (disposed != 0 || lister == null || !CanEditPath) { RefusePath("文件通道不可用"); return; }
+        if (treesLoading > 0) { RefusePath("正在打开另一个目录，请稍候"); return; }
+        if (text.Any(char.IsControl)) { RefusePath("路径不能包含控制字符"); return; }
+        if (!text.StartsWith('/')) { RefusePath("必须是以 / 开头的绝对路径"); return; }
+        string[] parts = text.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Any(p => p is "." or "..")) { RefusePath("路径不能包含 . 或 ..，请输入完整绝对路径"); return; }
+        string path = "/" + string.Join('/', parts), typed = PathInput;
+        // What was wrong with the last one; not what anything else has said since.
+        if (pathRefusal.Length > 0 && FileNotice == pathRefusal) FileNotice = "";
+        var mine = new PathJump(text, lister, ++navigation, selectedNode?.Path, lifetime.Token);
+        TakeJump(mine);
+        string? why;
+        try { why = !NeedsDirectory && IsInTree(path) ? await WalkToAsync(path, mine) : await OpenOutsideAsync(path, mine); }
+        catch (Exception e) { why = CannotOpen(path, e); }
+        if (disposed != 0 || !ReferenceEquals(jump, mine)) { mine.End(); return; }
+        TakeJump(null);
+        bool typedOn = PathInput != typed;
+        if (why != null) RefusePath(why);
+        // Somebody who has gone on typing meanwhile keeps the field.
+        else if (!typedOn) IsEditingPath = false;
+        PathJumped?.Invoke(why == null, typedOn);
+    }
+
+    static string CannotOpen(string path, Exception e) =>
+        $"无法打开 {Short(path)}：{(e is OperationCanceledException ? "读取没有完成，服务器没有回应，或文件通道已停止" : Short(e.Message))}";
+
+    const string Reread = "文件列表刚刚重新读取，没有跳转；请再试一次";
+
+    /// <summary>After each answer of the server: true when there is nothing more to do, with what stopped it, if anything did.
+    /// Nothing when the user went elsewhere meanwhile; that also ends the edit.</summary>
+    bool Ended(PathJump mine, out string? why)
+    {
+        why = null;
+        if (disposed != 0 || !ReferenceEquals(jump, mine)) return true;
+        if (!ReferenceEquals(mine.List, lister)) { why = Reread; return true; }
+        if (mine.Turn == navigation && (selectedNode == null || selectedNode.Path == mine.Before)) return false;
+        CancelEditPath();
+        return true;
+    }
+
+    /// <summary>There is no tree yet (the server refused REALPATH, and the user names a directory here instead of in the
+    /// question), or it does not begin at "/" (the server does not list that) and the path is not below its beginning: a tree
+    /// that begins at the path takes its place, all at once and only when the server has listed it. Until then, and
+    /// whatever stops it, the rows, the question and what is said there stay as they are.</summary>
+    async Task<string?> OpenOutsideAsync(string path, PathJump mine)
+    {
+        // Without a directory from the server only what the user named may be opened; this is such a one.
+        if (sftp is { HasWorkingDirectory: false }) sftp.AuthorizeAbsoluteDirectory(path);
+        var top = await mine.For(mine.List(path, false, lifetime.Token));
+        if (Ended(mine, out var why)) return why;
+        NeedsDirectory = false;
+        FileMessage = "";
+        ShowTree(path, top);
+        SetPath(path);
+        return null;
+    }
+
+    /// <summary>Down the tree by the names in it, and selects the last one. Returns what stopped it; null when it is there, or
+    /// when the user went elsewhere meanwhile.</summary>
+    async Task<string?> WalkToAsync(string path, PathJump mine)
+    {
+        if (path == rootPath) { SelectNothing(); return null; }
+        FileNodeViewModel? at = null;
+        string[] names = path[rootPath.Length..].Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < names.Length; i++)
+        {
+            var next = Named(at, names[i]);
+            if (next == null)
+            {
+                // Made since the directory was listed (mkdir in the terminal): looked for once more.
+                string? failed = await ListAgainAsync(at);
+                if (Ended(mine, out var why)) return why;
+                if (failed != null) return failed;
+                next = Named(at, names[i]);
+            }
+            if (next == null) return "没有找到路径：" + Short(path);
+            bool last = i == names.Length - 1;
+            if (next is { IsDirectory: true, IsLink: false })
+            {
+                next.IsExpanded = true;
+                await next.EnsureLoadedAsync();
+                if (Ended(mine, out var why)) return why;
+                // The last one says it in its own row.
+                if (!last && Unread(next) is { } failed) return failed;
+            }
+            else if (!last) return $"“{Short(next.Path)}”{(next.IsLink ? "是符号链接，不跟随展开" : "不是目录")}";
+            at = next;
+        }
+        SelectedNode = at;
+        return null;
+    }
+
+    /// <summary>The row of this name in a directory (null: at the top); a hidden one is shown because the user asks for it.</summary>
+    FileNodeViewModel? Named(FileNodeViewModel? directory, string name)
+    {
+        if (directory == null) RevealRoot(name); else directory.Reveal(name);
+        return (directory?.Children ?? FileRoots).FirstOrDefault(n => !n.IsPlaceholder && n.Name == name);
+    }
+
+    /// <summary>Lists a directory (null: the top) again. What went wrong, or null.</summary>
+    async Task<string?> ListAgainAsync(FileNodeViewModel? directory)
+    {
+        if (actions?.Source.Closed.IsCancellationRequested == true) return "文件通道已停止，文件列表不再更新";
+        var listing = rootListing;
+        await ReloadDirectoryAsync(directory?.Path ?? rootPath);
+        // At the top it has said so itself.
+        return directory != null ? Unread(directory) : ReferenceEquals(listing, rootListing) ? FileNotice : null;
+    }
+
+    /// <summary>Why a directory shows no listing, as its only row says it; null when it was listed.</summary>
+    static string? Unread(FileNodeViewModel directory) =>
+        directory.Children is [{ IsPlaceholder: true, Name: var note }] && (note.StartsWith("读取失败：", StringComparison.Ordinal) || note.StartsWith("读取没有完成：", StringComparison.Ordinal))
+            ? $"“{Short(directory.Path)}”{note}" : null;
 
     async Task ChangePermissionsAsync()
     {
@@ -364,6 +581,8 @@ public sealed partial class WorkspaceViewModel
         path = path.Trim();
         if (!path.StartsWith('/')) { FileNotice = "必须是以 / 开头的绝对路径"; return; }
         sftp.AuthorizeAbsoluteDirectory(path);
+        // A path that was typed before is no longer wanted.
+        CancelEditPath();
         NeedsDirectory = false;
         await LoadTreeAsync(path, lifetime.Token);
     }

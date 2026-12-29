@@ -64,6 +64,19 @@ public sealed class DialogInteraction(Func<Window?> owner) : IStudioInteraction
         finally { foreach (var folder in folders) folder.Dispose(); }
     });
 
+    public Task<string?> PickProgramAsync(string title) => Dispatcher.UIThread.InvokeAsync(async () =>
+    {
+        if (owner() is not { } window) return null;
+        int locks = AppLock.Locks;
+        // An application of macOS is a folder that the system's panel shows, and gives back, as one file.
+        var programs = OperatingSystem.IsWindows() ? new FilePickerFileType("程序") { Patterns = ["*.exe"] }
+            : new FilePickerFileType("程序") { AppleUniformTypeIdentifiers = ["com.apple.application-bundle", "public.unix-executable"] };
+        var start = OperatingSystem.IsMacOS() ? await window.StorageProvider.TryGetFolderFromPathAsync("/Applications") : null;
+        var files = await window.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { Title = title, AllowMultiple = false, FileTypeFilter = [programs], SuggestedStartLocation = start });
+        try { return files.Count == 0 || Locked(locks) ? null : files[0].TryGetLocalPath() is { } path ? Path.TrimEndingDirectorySeparator(path) : null; }
+        finally { foreach (var file in files) file.Dispose(); start?.Dispose(); }
+    });
+
     public Task<string?> PickSaveFileAsync(string title, string suggestedName) => Dispatcher.UIThread.InvokeAsync(async () =>
     {
         if (owner() is not { } window) return null;

@@ -82,13 +82,19 @@ public sealed partial class WorkspaceView : UserControl
             if (!right && (button != PointerUpdateKind.LeftButtonPressed || (e.KeyModifiers & (KeyModifiers.Shift | KeyModifiers.Control | KeyModifiers.Alt | KeyModifiers.Meta)) != 0)) return;
             var at = e.Source as Visual;
             if (at?.FindAncestorOfType<TreeViewItem>(includeSelf: true) is { } item) { if (right && item.DataContext is FileNodeViewModel node) fileModel.SelectedNode = node; }
-            else if (at?.FindAncestorOfType<ScrollBar>(includeSelf: true) == null) fileModel.SelectNothing();
+            else if (at?.FindAncestorOfType<ScrollBar>(includeSelf: true) == null)
+            {
+                fileModel.SelectNothing();
+                // Nothing there takes the keyboard from the path that was being typed.
+                CancelPath();
+            }
         }, Avalonia.Interactivity.RoutingStrategies.Tunnel, handledEventsToo: true);
         // While the context menu is open, pwd follow must not move the selection it acts on.
         if (tree.ContextMenu is { } menu)
         {
             menu.Opened += (_, _) => fileModel?.SetFileMenuOpen(true);
             menu.Closed += (_, _) => fileModel?.SetFileMenuOpen(false);
+            WireOpenWith(menu);
         }
         tree.DoubleTapped += (_, e) =>
         {
@@ -104,7 +110,7 @@ public sealed partial class WorkspaceView : UserControl
             else if (item?.DataContext is FileNodeViewModel { IsFile: true } file && fileModel != null)
             {
                 fileModel.SelectedNode = file;
-                if (fileModel.OpenEditorCommand.CanExecute(null)) fileModel.OpenEditorCommand.Execute(null);
+                if (fileModel.OpenFileCommand.CanExecute(null)) fileModel.OpenFileCommand.Execute(null);
             }
         };
         SizeChanged += (_, _) => Layout();
@@ -122,6 +128,7 @@ public sealed partial class WorkspaceView : UserControl
         DetachedFromVisualTree += (_, _) => { Appearance.Changed -= Details; Appearance.Changed -= Tabs; };
         WireTerminal();
         WireFiles(tree);
+        WirePathBar();
         WireLinks();
         // The middle button closes a tab of the centre column.
         terminal.AddHandler(PointerPressedEvent, (_, e) =>
@@ -209,7 +216,6 @@ public sealed partial class WorkspaceView : UserControl
                 Key.F2 => fileModel.RenameCommand,
                 Key.Delete => fileModel.DeleteCommand,
                 Key.F5 => fileModel.RefreshDirectoryCommand,
-                Key.Enter when fileModel.SelectedNode is { IsFile: true } => fileModel.OpenEditorCommand,
                 _ => null,
             };
             if (command?.CanExecute(null) != true || fileModel.SelectedNode == null && e.Key != Key.F5) return;
@@ -262,6 +268,199 @@ public sealed partial class WorkspaceView : UserControl
             string?[] paths = e.DataTransfer.TryGetFiles()?.Select(f => { string? path = f.TryGetLocalPath(); f.Dispose(); return path; }).ToArray() ?? [];
             if (paths.Length > 0) _ = fileModel.DropAsync(target, paths.OfType<string>().ToArray(), paths.Count(p => p == null));
         });
+    }
+
+    /// <summary>"打开方式": the built-in editor, the editors of this computer and the user's own program, the default one named so.
+    /// Filled before the menu is shown (see <see cref="FilledAsItOpens"/>), and again when a look at the disk finds others.</summary>
+    void WireOpenWith(ContextMenu menu)
+    {
+        var entries = new System.Collections.ObjectModel.ObservableCollection<object>();
+        menu.Items.OfType<MenuItem>().First(m => m.Name == "OpenWith").ItemsSource = entries;
+        IReadOnlyList<(string Id, string Title, bool Able)> shown = [];
+        void Fill()
+        {
+            var p = Appearance.Current;
+            var choices = new List<(string Id, string Title, bool Able)> { (ExternalEditors.BuiltIn, ExternalEditors.BuiltInTitle, true) };
+            choices.AddRange(ExternalEditors.Known.Where(k => k.Id == p.FileOpener || ExternalEditors.Found.Any(f => f.Id == k.Id))
+                .Select(k => ExternalEditors.Found.Any(f => f.Id == k.Id) ? (k.Id, k.Title, true) : (k.Id, k.Title + "（未安装）", false)));
+            if (p.CustomEditorPath.Length > 0) choices.Add((ExternalEditors.Custom, ExternalEditors.CustomTitle(p.CustomEditorPath), true));
+            choices = choices.Select(c => c.Id == p.FileOpener ? c with { Title = c.Title + "（默认）" } : c).ToList();
+            if (choices.SequenceEqual(shown)) return;
+            shown = choices;
+            entries.Clear();
+            foreach (var (id, title, able) in choices)
+            {
+                // A text block: a program's name may hold "_", which a menu takes for its access key.
+                var item = new MenuItem { Header = new TextBlock { Text = title, MaxWidth = 320, TextTrimming = Avalonia.Media.TextTrimming.CharacterEllipsis }, IsEnabled = able, Command = new RelayCommand(() => fileModel?.OpenWithCommand.Execute(id)) };
+                Avalonia.Automation.AutomationProperties.SetName(item, title);
+                entries.Add(item);
+            }
+        }
+        async void Look() { await ExternalEditors.LookAsync(); Fill(); }
+        Fill();
+        menu.Opening += (_, _) => { Fill(); Look(); };
+        // So that the first menu has them all.
+        AttachedToVisualTree += (_, _) => { if (ExternalEditors.Found.Count == 0) Look(); };
+    }
+
+    // ---------- path bar: a whole path, typed or pasted ----------
+
+    TextBox pathBox = null!;
+    ScrollViewer pathCrumbs = null!;
+    /// <summary>The keyboard was in the field when it was last there, and nobody took it away.</summary>
+    bool pathHadKeys;
+    /// <summary>When the Enter that went to a path, or opened a file, was last seen held down; 0 once it was let go.</summary>
+    long pathEnterAt;
+    /// <summary>The window whose keys are watched for that, while this view is in it.</summary>
+    TopLevel? pathWindow;
+
+    void WirePathBar()
+    {
+        var bar = this.FindControl<Panel>("PathBar")!;
+        pathCrumbs = this.FindControl<ScrollViewer>("PathCrumbs")!;
+        pathBox = this.FindControl<TextBox>("PathBox")!;
+        // Beside the steps (they take their own clicks).
+        bar.PointerPressed += (_, e) =>
+        {
+            if (fileModel is not { IsEditingPath: false, CanEditPath: true } || e.GetCurrentPoint(bar).Properties.PointerUpdateKind != PointerUpdateKind.LeftButtonPressed
+                || (e.Source as Visual)?.FindAncestorOfType<Button>(includeSelf: true) != null) return;
+            e.Handled = true;
+            fileModel.BeginEditPathCommand.Execute(null);
+        };
+        // The end of a long path is what tells where one is; also when the column gets narrower.
+        pathCrumbs.ScrollChanged += (_, e) => { if (e.ExtentDelta.X != 0 || e.ViewportDelta.X != 0) ShowLastCrumb(); };
+        pathBox.KeyDown += (_, e) =>
+        {
+            // An input method that is composing has the keys first.
+            if (fileModel == null || e.KeyModifiers != KeyModifiers.None || e.Key is not (Key.Enter or Key.Escape) || pathBox.FindDescendantPreedit()) return;
+            e.Handled = true;
+            if (e.Key == Key.Enter)
+            {
+                pathEnterAt = Environment.TickCount64;
+                fileModel.SubmitPathCommand.Execute(null);
+                return;
+            }
+            CancelPath();
+            if (KeyboardFocus.IsFree(this, pathBox)) FocusRow(this.FindControl<TreeView>("FileTree")!);
+        };
+        // The Enter that went to a path is one, however long it is held: it does not also open or close the row it led to.
+        // Any other opens the file it is on, before the rows get it: they take Enter for themselves, and that of a file in a
+        // folder closed the folder. Held, it opens once.
+        this.FindControl<TreeView>("FileTree")!.AddHandler(KeyDownEvent, (_, e) =>
+        {
+            if (e.Key != Key.Enter) return;
+            if (IsPathEnterHeld()) { e.Handled = true; return; }
+            if (e.KeyModifiers != KeyModifiers.None || fileModel == null || (e.Source as Visual)?.FindAncestorOfType<TreeViewItem>(includeSelf: true)?.DataContext is not FileNodeViewModel { IsFile: true } file) return;
+            e.Handled = true;
+            pathEnterAt = Environment.TickCount64;
+            fileModel.SelectedNode = file;
+            if (fileModel.OpenFileCommand.CanExecute(null)) fileModel.OpenFileCommand.Execute(null);
+        }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+        // Let go is let go, wherever the keyboard is by then: nowhere, between the field that has just been put away and the
+        // row, and then only the window hears of it. In another window it may be let go unheard.
+        AttachedToVisualTree += (_, _) => WatchPathEnter(TopLevel.GetTopLevel(this));
+        DetachedFromVisualTree += (_, _) => WatchPathEnter(null);
+        pathBox.GotFocus += (_, _) => pathHadKeys = true;
+        pathBox.LostFocus += (_, _) =>
+        {
+            // Put away with the edit, it did not lose the keyboard to anything.
+            if (fileModel is not { IsEditingPath: true }) return;
+            pathHadKeys = false;
+            Dispatcher.UIThread.Post(LeavePathBox);
+        };
+    }
+
+    void WatchPathEnter(TopLevel? window)
+    {
+        pathEnterAt = 0;
+        if (ReferenceEquals(window, pathWindow)) return;
+        if (pathWindow != null) { pathWindow.RemoveHandler(KeyUpEvent, OnWindowKeyUp); if (pathWindow is Window w) w.Deactivated -= OnWindowDeactivated; }
+        pathWindow = window;
+        if (window != null) { window.AddHandler(KeyUpEvent, OnWindowKeyUp, Avalonia.Interactivity.RoutingStrategies.Tunnel, handledEventsToo: true); if (window is Window w) w.Deactivated += OnWindowDeactivated; }
+    }
+    void OnWindowKeyUp(object? sender, KeyEventArgs e) { if (e.Key == Key.Enter) pathEnterAt = 0; }
+    void OnWindowDeactivated(object? sender, EventArgs e) => pathEnterAt = 0;
+
+    /// <summary>The user gives the edit up: an Enter from before has nothing to do with what comes next.</summary>
+    void CancelPath()
+    {
+        pathEnterAt = 0;
+        fileModel?.CancelEditPath();
+    }
+
+    /// <summary>Should a key-up get lost, a pause longer than any keyboard waits before it repeats counts as letting go.</summary>
+    bool IsPathEnterHeld()
+    {
+        if (pathEnterAt == 0 || Environment.TickCount64 - pathEnterAt >= 3000) return false;
+        pathEnterAt = Environment.TickCount64;
+        return true;
+    }
+
+    void ShowLastCrumb() => pathCrumbs.Offset = pathCrumbs.Offset.WithX(Math.Max(0, pathCrumbs.Extent.Width - pathCrumbs.Viewport.Width));
+
+    void OnPathSegments(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+    {
+        if (e.Action != System.Collections.Specialized.NotifyCollectionChangedAction.Reset) return; // each path begins with one
+        Dispatcher.UIThread.Post(ShowLastCrumb, DispatcherPriority.Background);
+    }
+
+    /// <summary>The keyboard has left the field: the edit is over. Not while the path is being looked for, not for the
+    /// field's own menu ("粘贴"), and not when the user is in another window, maybe to copy the path there: the keyboard
+    /// comes back to the field with the window.</summary>
+    void LeavePathBox()
+    {
+        if (fileModel is not { IsEditingPath: true, IsGoingToPath: false } || pathBox.IsKeyboardFocusWithin || TopLevel.GetTopLevel(this) is Window { IsActive: false }) return;
+        if (pathBox.ContextFlyout is { IsOpen: true } menu)
+        {
+            // The menu is one for all fields.
+            void Closed(object? sender, EventArgs e) { menu.Closed -= Closed; Dispatcher.UIThread.Post(LeavePathBox, DispatcherPriority.Background); }
+            menu.Closed += Closed;
+            return;
+        }
+        CancelPath();
+    }
+
+    void FocusPathBox(bool select = true) => Dispatcher.UIThread.Post(() =>
+    {
+        if (fileModel is not { IsEditingPath: true }) return;
+        KeyboardFocus.FocusText(pathBox);
+        if (select) pathBox.SelectAll();
+    });
+
+    /// <summary>The path that was typed is there: its row is brought into sight, and gets the keyboard if that was in the field.
+    /// Or it is not: the field has it all selected, for another try, unless the user is elsewhere by now, or typing the next
+    /// one (selected, that would be gone with the next key).</summary>
+    void OnPathJumped(bool reached, bool typedOn)
+    {
+        bool keys = pathHadKeys || pathBox.IsKeyboardFocusWithin;
+        // Somebody who has gone on typing is still there, and will not come to the field once more.
+        if (reached && fileModel is not { IsEditingPath: true } && !pathBox.IsKeyboardFocusWithin) pathHadKeys = false;
+        var source = fileModel;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (fileModel == null || !ReferenceEquals(source, fileModel) || fileModel.IsGoingToPath) return;
+            if (!reached)
+            {
+                if (!keys && !KeyboardFocus.IsFree(this)) LeavePathBox();
+                else if (fileModel.IsEditingPath) FocusPathBox(select: !typedOn);
+                return;
+            }
+            var tree = this.FindControl<TreeView>("FileTree")!;
+            // The rows on the way were only just opened.
+            tree.UpdateLayout();
+            if (keys && !fileModel.IsEditingPath && KeyboardFocus.IsFree(this, pathBox)) FocusRow(tree);
+            // Once more in line: the tree itself scrolls to a new row after the layout, to its end when more is in it than fits.
+            Dispatcher.UIThread.Post(() => { if (ReferenceEquals(source, fileModel)) ShowRow(tree, source!.SelectedNode); }, DispatcherPriority.Background);
+        }, DispatcherPriority.Background);
+    }
+
+    /// <summary>Scrolls to a row, with what is in it as far as it fits; null: to the top.</summary>
+    static void ShowRow(TreeView tree, FileNodeViewModel? node)
+    {
+        if (node == null) { tree.GetVisualDescendants().OfType<ScrollViewer>().FirstOrDefault()?.ScrollToHome(); return; }
+        if (tree.TreeContainerFromItem(node) is not TreeViewItem row) return;
+        row.BringIntoView();
+        if (row.GetVisualDescendants().OfType<Border>().FirstOrDefault(b => b.Name == "PART_LayoutRoot") is { } band) band.BringIntoView();
     }
 
     const int MenuCommands = 30;
@@ -340,6 +539,11 @@ public sealed partial class WorkspaceView : UserControl
             fileModel.PropertyChanged -= OnFilesChanged;
             fileModel.RowsChanging -= OnRowsChanging;
             fileModel.RowsChanged -= OnRowsChanged;
+            fileModel.PathJumped -= OnPathJumped;
+            fileModel.PathSegments.CollectionChanged -= OnPathSegments;
+            // What was being typed there was for its files.
+            CancelPath();
+            pathHadKeys = false;
             // Its menu is not the one that is open now.
             fileModel.SetFileMenuOpen(false);
         }
@@ -349,12 +553,19 @@ public sealed partial class WorkspaceView : UserControl
         fileModel.PropertyChanged += OnFilesChanged;
         fileModel.RowsChanging += OnRowsChanging;
         fileModel.RowsChanged += OnRowsChanged;
+        fileModel.PathJumped += OnPathJumped;
+        fileModel.PathSegments.CollectionChanged += OnPathSegments;
         Dispatcher.UIThread.Post(ShowSelection, DispatcherPriority.Background);
     }
 
     void OnFilesChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName == nameof(WorkspaceViewModel.SelectedNode)) ShowSelection();
+        else if (e.PropertyName == nameof(WorkspaceViewModel.IsEditingPath) && fileModel!.IsEditingPath)
+        {
+            pathEnterAt = 0;
+            FocusPathBox();
+        }
     }
 
     MenuFlyout? linkFlyout;

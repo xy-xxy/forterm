@@ -19,6 +19,8 @@ public sealed partial class App : Application
             desktop.ShutdownMode = Avalonia.Controls.ShutdownMode.OnLastWindowClose;
             Forterm.Studio.Services.Appearance.Apply(Forterm.Studio.Services.Appearance.Load(StudioPaths.DataDirectory, out string? settingsProblem));
             Forterm.Studio.Services.Motion.Follow(this);
+            // What external editors left behind days ago.
+            Forterm.Studio.Services.ExternalEditStore.CleanOnce(StudioPaths.DataDirectory);
             var knownHosts = new KnownHosts(StudioPaths.DataDirectory);
             var credentials = new CredentialStore(VaultFactory.ForCurrentPlatform(StudioPaths.DataDirectory));
             LibraryStore library;

@@ -188,6 +188,9 @@ internal sealed class ScriptedInteraction(params string[][] answers) : IStudioIn
     public string? Folder { get; set; }
     public Task<string[]> PickOpenFilesAsync(string title) => Task.FromResult(OpenFiles);
     public Task<string?> PickFolderAsync(string title) => Task.FromResult(Folder);
+    /// <summary>The program chosen in "选择程序…" (null: cancelled).</summary>
+    public string? Program { get; set; }
+    public Task<string?> PickProgramAsync(string title) => Task.FromResult(Program);
     public Task<string?> PickSaveFileAsync(string title, string suggestedName) => Task.FromResult(SaveFile);
     public Task CopyTextAsync(string text) { Clipboard = text; return Task.CompletedTask; }
     public List<ToastMessage> Toasts { get; } = new();

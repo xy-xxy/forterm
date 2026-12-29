@@ -507,6 +507,7 @@ public sealed class RootRelay : IAsyncDisposable
         string op = $"exec 6> data || exit 87; ( {Enter(directory)}{Guard} test -f {f} && test ! -L {f} || exit 91; set -- $(command ls -ldn -- {f}); test \"$2\" = 1 || exit 76; {copy} ) || exit $?;"
             + (most is { } most2 ? $" test $(command wc -c < data) -le {Number(most2)} || exit 89;" : "") + $" command chown -h {Number(owner)} data";
         var o = await RunAsync(op, Copying(size), ct, keep: true);
+        if (o.Exit == 89 && most is { } limit && limit != RemoteText.MaxBytes) throw new RelayException($"读取 {path}：文件超过 {FileActions.Size(limit)}");
         if (o.Exit != 0) throw Failed(o, "读取 " + path);
         return o.Directory + "/data";
     }

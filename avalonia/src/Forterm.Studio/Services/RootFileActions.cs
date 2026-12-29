@@ -103,6 +103,38 @@ public sealed class RootFileActions(RootRelay relay, SftpLease sftp, TransferQue
         finally { await relay.ReleaseAsync(staged); }
     }
 
+    /// <summary>What an external editor may be given in root mode: every save is copied by root twice, and read once more.</summary>
+    public const long MostExternal = 16L << 20;
+
+    /// <summary>A regular file, as root reads it, for an external editor: into <paramref name="local"/>, which must be new.</summary>
+    internal async Task FetchExternalAsync(string path, long size, string local, IProgress<TransferProgress> progress, CancellationToken ct)
+    {
+        progress.Report(new(0, size, "root 复制中"));
+        string staged = await relay.FetchAsync(path, size, ct, MostExternal);
+        try
+        {
+            var directory = await safe.CaptureDirectoryAsync(sftp, RootRelay.Join(relay.Staging, staged[..staged.LastIndexOf('/')]), ct);
+            await safe.DownloadAsync(new DownloadPlan(directory, await safe.CaptureRemoteMetadataAsync(directory, "data", ct), safe.CaptureLocalMetadata(local), false), progress, ct);
+        }
+        finally { await relay.ReleaseAsync(staged); }
+    }
+
+    /// <summary>What an external editor saved takes the place of the version it was given (<paramref name="oldHash"/>), as a save
+    /// of the built-in editor does; <paramref name="input"/> is a copy nobody writes to, with its hash.</summary>
+    internal async Task ReplaceExternalAsync(LocalFileVersion input, string path, string oldHash, IProgress<TransferProgress> progress, CancellationToken ct)
+    {
+        long length = input.Stamp!.Length;
+        string staged = relay.NewStaged();
+        try
+        {
+            var directory = await StagingAsync(ct);
+            string hash = await safe.UploadWithHashAsync(new UploadPlan(directory, await safe.CaptureRemoteMetadataAsync(directory, staged, ct), input, false), progress, ct);
+            progress.Report(new(length, length, "提交中"));
+            await relay.ReplaceAsync(staged, path, oldHash, hash, length, ct);
+        }
+        finally { await relay.ReleaseAsync(staged); }
+    }
+
     /// <summary>Stages <paramref name="content"/> over the file channel (a new file of the login account), then lets root
     /// use it.</summary>
     async Task<string> StageAsync(byte[] content, CancellationToken ct)

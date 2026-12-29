@@ -66,9 +66,16 @@ public sealed record StudioPreferences
     public int EditorTab { get; init; } = 4;
     public bool EditorSpaces { get; init; }
     public bool EditorLineNumbers { get; init; } = true;
+    /// <summary>"缩进参考线": thin lines where blocks are indented.</summary>
+    public bool EditorIndentGuides { get; init; } = true;
     public bool EditorColours { get; init; } = true;
     /// <summary>Languages chosen by hand: ".conf" or a whole name, lower case → <see cref="EditorLanguage.Id"/>.</summary>
     public IReadOnlyDictionary<string, string>? EditorLanguages { get; init; }
+    /// <summary>"默认打开文件方式": what a double click or Enter opens a file with, one of <see cref="ExternalEditors"/>:
+    /// "builtin", a known editor ("vscode", …), or "custom" (<see cref="CustomEditorPath"/>).</summary>
+    public string FileOpener { get; init; } = ExternalEditors.BuiltIn;
+    /// <summary>"自定义程序": a program of this computer (.exe, .app or an executable); "" = none chosen.</summary>
+    public string CustomEditorPath { get; init; } = "";
 
     /// <summary>"快捷键" changed by the user: id → gesture; "" = off. null = all as they come.</summary>
     public IReadOnlyDictionary<string, string>? Shortcuts { get; init; }
@@ -149,6 +156,8 @@ public sealed record StudioPreferences
         EditorFont = FontName(EditorFont),
         EditorTab = EditorTab is >= 1 and <= 16 ? EditorTab : 4,
         EditorLanguages = Languages(EditorLanguages),
+        FileOpener = ExternalEditors.IsKnown(FileOpener) ? FileOpener : ExternalEditors.BuiltIn,
+        CustomEditorPath = Line(CustomEditorPath, 1024) is { Length: > 0 } program && Path.IsPathFullyQualified(program) ? program : "",
         Shortcuts = Services.Shortcuts.Validated(Shortcuts),
         FileSort = Appearance.FileSorts.Any(s => s.Key == FileSort) ? FileSort : "name",
         DownloadFolder = Line(DownloadFolder, 1024) is { Length: > 0 } folder && Path.IsPathFullyQualified(folder) ? folder : "",

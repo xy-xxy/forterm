@@ -230,6 +230,16 @@
 
         <!-- 编辑器 -->
         <StackPanel IsVisible="{Binding IsEditor}">
+          <Border Classes="card" IsVisible="{Binding Shown[edopen]}">
+            <Grid ColumnDefinitions="*,240" RowDefinitions="Auto,Auto" RowSpacing="8">
+              <StackPanel Spacing="3" Margin="0,0,16,0"><TextBlock Classes="h" Text="默认打开文件方式"/><TextBlock Classes="hint" Text="双击文件，或选中文件后按回车时使用；文件右键菜单的“打开方式”可以临时选用其他方式。用外部编辑器保存后，会自动核对服务器上的版本并排队回传；FTP 会话只能使用内置编辑器。"/></StackPanel>
+              <StackPanel Grid.Column="1" Spacing="8" VerticalAlignment="Center">
+                <ComboBox ItemsSource="{Binding Openers}" SelectedItem="{Binding Opener}" HorizontalAlignment="Stretch" AutomationProperties.Name="默认打开文件方式"/>
+                <Button Classes="secondary" Content="选择程序…" Command="{Binding ChooseEditorCommand}" IsEnabled="{Binding CanChooseEditor}" HorizontalAlignment="Right"/>
+              </StackPanel>
+              <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Classes="hint" Classes.bad="{Binding OpenerIsBad}" Text="{Binding OpenerText}" IsVisible="{Binding HasOpenerText}"/>
+            </Grid>
+          </Border>
           <Border Classes="card" IsVisible="{Binding Shown[edfont]}">
             <Grid ColumnDefinitions="*,240" RowDefinitions="Auto,Auto" RowSpacing="10">
               <StackPanel Spacing="3" Margin="0,0,16,0"><TextBlock Classes="h" Text="编辑器字体"/><TextBlock Classes="hint" Text="颜色取自终端配色。"/></StackPanel>
@@ -253,11 +263,13 @@
             </Grid>
           </Border>
           <Border Classes="card" IsVisible="{Binding Shown[edshow]}">
-            <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" RowSpacing="6">
+            <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
               <TextBlock Classes="h" Text="显示行号" VerticalAlignment="Center"/>
               <ToggleSwitch Grid.Column="1" IsChecked="{Binding EditorLineNumbers}" OnContent="已启用" OffContent="不启用" AutomationProperties.Name="显示行号"/>
-              <TextBlock Grid.Row="1" Classes="h" Text="显示空格和制表符" VerticalAlignment="Center"/>
-              <ToggleSwitch Grid.Row="1" Grid.Column="1" IsChecked="{Binding EditorWhitespace}" OnContent="已启用" OffContent="不启用" AutomationProperties.Name="显示空格和制表符"/>
+              <TextBlock Grid.Row="1" Classes="h" Text="显示缩进参考线" VerticalAlignment="Center"/>
+              <ToggleSwitch Grid.Row="1" Grid.Column="1" IsChecked="{Binding EditorIndentGuides}" OnContent="已启用" OffContent="不启用" AutomationProperties.Name="显示缩进参考线"/>
+              <TextBlock Grid.Row="2" Classes="h" Text="显示空格和制表符" VerticalAlignment="Center"/>
+              <ToggleSwitch Grid.Row="2" Grid.Column="1" IsChecked="{Binding EditorWhitespace}" OnContent="已启用" OffContent="不启用" AutomationProperties.Name="显示空格和制表符"/>
             </Grid>
           </Border>
           <Border Classes="card" IsVisible="{Binding Shown[edcolour]}">
@@ -517,7 +529,7 @@
                   <CheckBox Content="连接、分组和隧道" IsChecked="{Binding RestoreConnections}"/>
                 </StackPanel>
                 <CheckBox IsChecked="{Binding RestoreTrusted}">
-                  <TextBlock TextWrapping="Wrap" FontSize="12" Text="这是我自己做的备份：同时恢复会自动执行或影响本机的内容（连接的初始执行、保活命令、算法偏好；空闲保活；本地终端程序；默认下载目录；粘贴确认、右键菜单、选中即复制；记住输入过的命令；监控阈值；快捷键；自动锁定和启动时锁定）"/>
+                  <TextBlock TextWrapping="Wrap" FontSize="12" Text="这是我自己做的备份：同时恢复会自动执行或影响本机的内容（连接的初始执行、保活命令、算法偏好；空闲保活；本地终端程序；默认下载目录；文件打开方式；粘贴确认、右键菜单、选中即复制；记住输入过的命令；监控阈值；快捷键；自动锁定和启动时锁定）"/>
                 </CheckBox>
                 <TextBlock Classes="hint" Text="{Binding PlanText}" TextWrapping="Wrap"/>
                 <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">

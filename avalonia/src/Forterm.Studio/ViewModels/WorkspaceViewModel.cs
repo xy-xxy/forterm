@@ -269,6 +269,7 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
             return existing;
         }
         if (ShowOpened() is { } opened) return opened;
+        if (!await MayOpenBesideExternalAsync(node.Path)) return null;
         if (desk.Editors.Count() >= MaxEditors) throw new IOException($"最多同时打开 {MaxEditors} 个文件，请先关闭已保存的文件");
         if (RootWaits()) return null;
         var document = rootOn ? await RootOpenTextAsync(node) : await actions.OpenTextAsync(node, lifetime.Token);
@@ -302,7 +303,7 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
     int ActiveTransfers => queue?.Snapshot().Count(s => s.State is TransferState.Queued or TransferState.Running or TransferState.Verifying or TransferState.Committing) ?? 0;
 
     /// <summary>True when closing would discard drafts or cancel queued/running transfers.</summary>
-    public bool NeedsCloseConfirmation => Editors.Any(e => e.IsDirty || e.IsSaving) || ActiveTransfers > 0 || DraftsElsewhere.Any();
+    public bool NeedsCloseConfirmation => Editors.Any(e => e.IsDirty || e.IsSaving) || ActiveTransfers > 0 || DraftsElsewhere.Any() || externals.Any(e => e.MayBeUnsent) || linked?.externals.Any(e => e.MayBeUnsent) == true;
 
     /// <summary>Before closing the workspace (tab or window): unsaved drafts and queued or running
     /// transfers need explicit confirmation; a save in progress must finish first. <paramref name="all"/>: everything is
@@ -313,11 +314,15 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
         var elsewhere = all ? [] : DraftsElsewhere.ToList();
         if (elsewhere.Any(e => e.IsSaving)) { Status = "有文件正在保存，请等待结果或在传输管理中取消。"; return false; }
         if (unsaved.Any(e => e.IsSaving)) { Status = "有文件正在保存，请等待结果或在传输管理中取消。"; return false; }
+        var outside = await UnsentAsync(externals);
+        var outsideLinked = all || linked is not { } files ? [] : await UnsentAsync(files.externals);
         int active = ActiveTransfers;
-        if (unsaved.Count == 0 && active == 0 && elsewhere.Count == 0) return true;
+        if (unsaved.Count == 0 && active == 0 && elsewhere.Count == 0 && outside.Count == 0 && outsideLinked.Count == 0) return true;
         var parts = new List<string>();
         if (unsaved.Count > 0) parts.Add("以下内存草稿未保存，将无法恢复：\n" + string.Join("\n", unsaved.Select(e => e.Path)));
         if (elsewhere.Count > 0) parts.Add("以下草稿在关联的会话里打开，关闭后变为只读、不能再保存：\n" + string.Join("\n", elsewhere.Select(e => e.Path)));
+        if (outside.Count > 0) parts.Add("以下文件在外部编辑器里的修改还没有回传，关闭后不再自动回传；修改保留在本机，请自行处理：\n" + ListUnsent(outside));
+        if (outsideLinked.Count > 0) parts.Add($"关联的文件会话“{linked?.Title}”里，以下外部编辑还没有回传（它会恢复为单独的页签；修改也保留在本机）：\n" + ListUnsent(outsideLinked));
         if (active > 0) parts.Add($"{active} 个传输或操作仍在排队或进行，关闭会取消它们（已完成的不回滚）。");
         return await interaction.ConfirmAsync($"关闭“{Title}”？", string.Join("\n\n", parts), "关闭", danger: true);
     }
@@ -424,7 +429,7 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
     public bool HasFiles => actions != null;
     internal FileActions? Actions => actions;
     public bool CanUseTerminalFromFiles => Desk is { session: not null, CanAddTerminal: true };
-    public bool NeedsDirectory { get => needsDirectory; private set => Set(ref needsDirectory, value); }
+    public bool NeedsDirectory { get => needsDirectory; private set { if (!Set(ref needsDirectory, value)) return; Raise(nameof(CanEditPath)); Raise(nameof(CanCopyDirectoryPath)); } }
 
     public string Status { get => status; internal set => Set(ref status, value); }
     public string FileMessage { get => fileMessage; private set { if (Set(ref fileMessage, value)) Raise(nameof(HasFileMessage)); } }
@@ -877,6 +882,8 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
         actions = new FileActions(source, queue!, interaction, list, path => Dispatcher.UIThread.Post(() => _ = ReloadDirectoryAsync(path)), Title, session) { Commands = commands };
         actions.Queued += (id, kind) => Transfers?.Register(id, kind);
         Raise(nameof(HasFiles));
+        Raise(nameof(CanEditPath));
+        Raise(nameof(CanCopyDirectoryPath));
         Raise(nameof(CanRootMode));
         Raise(nameof(OffersLink));
     }
@@ -886,6 +893,16 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
     /// <summary>Shows the tree from "/" and expands it down to the start directory, as the
     /// reference does. If "/" cannot be listed (chroot, policy), the start directory is the root.</summary>
     async Task LoadTreeAsync(string home, CancellationToken ct)
+    {
+        treesLoading++;
+        try { await LoadTreeFromTopAsync(home, ct); }
+        finally { treesLoading--; }
+    }
+
+    /// <summary>A tree is being loaded: where it begins, and its rows, are not settled yet, and a typed path has to wait.</summary>
+    int treesLoading;
+
+    async Task LoadTreeFromTopAsync(string home, CancellationToken ct)
     {
         var list = lister!;
         FileMessage = "";
@@ -899,11 +916,7 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
         }
         // Root mode began or ended meanwhile: a later load shows the tree.
         if (!ReferenceEquals(list, lister)) return;
-        rootListing = top;
-        rootRevealed.Clear();
-        FileRoots.Clear();
-        foreach (var entry in FileNodeViewModel.Arrange(top)) FileRoots.Add(new FileNodeViewModel(entry, Following, lifetime.Token));
-        SelectNothing();
+        ShowTree(rootPath, top);
         SetPath(home);
         if (home == rootPath) return;
         var current = await ExpandToAsync(home);
@@ -911,6 +924,17 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
         if (CurrentDirectory == home) return;
         SetPath(CurrentDirectory);
         FileNotice = $"没有找到目录 {home}，当前在 {CurrentDirectory}";
+    }
+
+    /// <summary>Another tree, with nothing selected. The path bar is the caller's.</summary>
+    void ShowTree(string root, IReadOnlyList<RemoteEntry> top)
+    {
+        rootPath = root;
+        rootListing = top;
+        rootRevealed.Clear();
+        FileRoots.Clear();
+        foreach (var entry in FileNodeViewModel.Arrange(top)) FileRoots.Add(new FileNodeViewModel(entry, Following, lifetime.Token));
+        SelectNothing();
     }
 
     /// <summary>The root of the tree, or somewhere below it ("/home" is not below "/ho").</summary>
@@ -959,8 +983,10 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
             if (path.TrimEnd('/') == rootPath.TrimEnd('/'))
             {
                 var list = lister;
-                var listed = await list(rootPath, true, lifetime.Token);
-                if (!ReferenceEquals(list, lister)) return;
+                string root = rootPath;
+                var listed = await list(root, true, lifetime.Token);
+                // Another tree is shown by now (root mode, or a typed path outside this one): these are not its rows.
+                if (!ReferenceEquals(list, lister) || root != rootPath) return;
                 rootListing = listed;
                 KeepSelection();
                 FillRoots(list);
@@ -1163,6 +1189,7 @@ public sealed partial class WorkspaceViewModel : TabViewModel, IDisposable
         CenterTabs.Clear();
         Terminals.Clear();
         EndLinks();
+        EndExternals();
         Monitor?.Dispose();
         Transfers?.Dispose();
         queue?.Dispose();

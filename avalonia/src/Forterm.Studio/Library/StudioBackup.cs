@@ -107,6 +107,7 @@ public sealed class StudioBackup
                 // What sends by itself, a program that is started, and where files are put: not from just any file.
                 IdleKeepAlive = now.IdleKeepAlive, IdleMinutes = now.IdleMinutes, IdleInput = now.IdleInput, IdleHours = now.IdleHours, IdleFullScreen = now.IdleFullScreen,
                 LocalShell = now.LocalShell, LocalShellArgs = now.LocalShellArgs, LocalTerminalType = now.LocalTerminalType, DownloadFolder = now.DownloadFolder,
+                FileOpener = now.FileOpener, CustomEditorPath = now.CustomEditorPath,
                 // Guards stay up, warnings on, and keys where they are.
                 Thresholds = now.Thresholds, Shortcuts = now.Shortcuts,
                 ConfirmPaste = now.ConfirmPaste || saved.ConfirmPaste, RightClickMenu = now.RightClickMenu || saved.RightClickMenu, CopyOnSelect = now.CopyOnSelect && saved.CopyOnSelect,

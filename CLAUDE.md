@@ -17,7 +17,7 @@ Forterm is a bastion-host (堡垒机) terminal plus file manager for Windows 10/
 - terminal writes such as "CD to terminal", initial script, keepalive command and pwd follow are allowed;
 - connection-list latency is a TCP-handshake timing only;
 - metrics are shown only for sessions already open;
-- the built-in editor is the only editor.
+- the built-in editor is the default editor; since 0.1.1 (user, 2026-12-29) files can also be opened in an editor of this computer, chosen in 系统配置 → 编辑器 or per file under the context menu's "打开方式" (`ExternalEditors`). What is saved there is checked against the server's version and goes back by itself through the session's `TransferQueue` (`ExternalEdits`); an untrusted backup keeps this computer's own choice.
 
 The reference screenshots in `资料/` contain real IPs. Never commit or publish them.
 

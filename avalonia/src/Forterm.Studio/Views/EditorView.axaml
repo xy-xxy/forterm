@@ -82,15 +82,17 @@
     </Border>
     <!-- where the caret is -->
     <Border DockPanel.Dock="Bottom" Height="24" BorderBrush="{DynamicResource St.Line}" BorderThickness="0,1,0,0">
-      <Grid ColumnDefinitions="Auto,*,Auto,Auto" Margin="10,0,8,0" ColumnSpacing="10">
+      <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto" Margin="10,0,8,0" ColumnSpacing="8">
         <Button Name="PositionButton" Classes="status" ToolTip.Tip="跳到行（Ctrl+G）" AutomationProperties.Name="跳到行"><TextBlock Name="PositionText" FontSize="11" FontFeatures="tnum"/></Button>
-        <TextBlock Name="SelectionText" Grid.Column="1" FontSize="11" Classes="dim" VerticalAlignment="Center"/>
+        <TextBlock Name="SelectionText" Grid.Column="1" FontSize="11" Classes="dim" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
         <TextBlock Name="SizeText" Grid.Column="2" FontSize="11" Classes="dim" VerticalAlignment="Center"/>
-        <Button Name="WrapButton" Grid.Column="3" Classes="status" ToolTip.Tip="自动换行" AutomationProperties.Name="自动换行"><TextBlock Name="WrapText" FontSize="11"/></Button>
+        <Button Name="NumbersButton" Grid.Column="3" Classes="status" ToolTip.Tip="显示或隐藏行号" AutomationProperties.Name="行号"><TextBlock Name="NumbersText" FontSize="11"/></Button>
+        <Button Name="GuidesButton" Grid.Column="4" Classes="status" ToolTip.Tip="显示或隐藏缩进参考线" AutomationProperties.Name="缩进线"><TextBlock Name="GuidesText" FontSize="11"/></Button>
+        <Button Name="WrapButton" Grid.Column="5" Classes="status" ToolTip.Tip="自动换行" AutomationProperties.Name="自动换行"><TextBlock Name="WrapText" FontSize="11"/></Button>
       </Grid>
     </Border>
     <ae:TextEditor Name="Editor" Document="{Binding Document}" IsReadOnly="{Binding !CanEdit}"
-                   HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto" Padding="6,4,0,0"
+                   HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
                    AutomationProperties.Name="远程文件内容"/>
   </DockPanel>
 </UserControl>

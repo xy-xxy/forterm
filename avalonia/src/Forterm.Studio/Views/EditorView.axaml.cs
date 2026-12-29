@@ -9,7 +9,9 @@ using Avalonia.Styling;
 using Avalonia.Threading;
 using AvaloniaEdit;
 using AvaloniaEdit.Document;
+using AvaloniaEdit.Editing;
 using AvaloniaEdit.Rendering;
+using Forterm.Studio.Controls;
 using Forterm.Studio.Services;
 using Forterm.Studio.ViewModels;
 
@@ -20,8 +22,13 @@ public sealed partial class EditorView : UserControl
 {
     readonly TextEditor editor;
     readonly TextBox findText, replaceText, lineText;
-    readonly TextBlock position, selection, size, wrap;
+    readonly TextBlock position, selection, size, numbers, guidesText, wrap;
     readonly FoundRenderer found = new();
+    readonly IndentGuides guides;
+    readonly BracketPair brackets;
+    readonly ColumnSelecting columns;
+    /// <summary>The line numbers; null while they are not shown.</summary>
+    EditorGutter? gutter;
     EditorTabViewModel? model;
 
     public EditorView()
@@ -34,21 +41,30 @@ public sealed partial class EditorView : UserControl
         position = this.FindControl<TextBlock>("PositionText")!;
         selection = this.FindControl<TextBlock>("SelectionText")!;
         size = this.FindControl<TextBlock>("SizeText")!;
+        numbers = this.FindControl<TextBlock>("NumbersText")!;
+        guidesText = this.FindControl<TextBlock>("GuidesText")!;
         wrap = this.FindControl<TextBlock>("WrapText")!;
         editor.Options.EnableHyperlinks = false;
         editor.Options.EnableEmailHyperlinks = false;
         editor.Options.HighlightCurrentLine = true;
+        guides = new IndentGuides(editor.TextArea);
+        brackets = new BracketPair(editor.TextArea);
+        editor.TextArea.TextView.BackgroundRenderers.Add(guides);
+        editor.TextArea.TextView.BackgroundRenderers.Add(brackets);
         editor.TextArea.TextView.BackgroundRenderers.Add(found);
+        columns = new ColumnSelecting(editor.TextArea, FocusText);
         // The component's own search panel has patterns without limits; ours takes its place and its keys.
         editor.TemplateApplied += (_, _) => Dispatcher.UIThread.Post(() => { try { editor.SearchPanel?.Uninstall(); } catch (InvalidOperationException) { } });
-        editor.TextArea.Caret.PositionChanged += (_, _) => ShowPositionSoon();
-        editor.TextArea.SelectionChanged += (_, _) => ShowPositionSoon();
+        editor.TextArea.Caret.PositionChanged += (_, _) => OnMoved();
+        editor.TextArea.SelectionChanged += (_, _) => OnMoved();
         DataContextChanged += (_, _) => Bind(DataContext as EditorTabViewModel);
         ActualThemeVariantChanged += (_, _) => ApplyColours();
         AddHandler(KeyDownEvent, OnKeys, RoutingStrategies.Tunnel);
         AddHandler(PointerWheelChangedEvent, OnWheel, RoutingStrategies.Tunnel);
         this.FindControl<Button>("FindButton")!.Click += (_, _) => model?.Find.Open(replace: false);
         this.FindControl<Button>("PositionButton")!.Click += (_, _) => model?.Find.OpenLine();
+        this.FindControl<Button>("NumbersButton")!.Click += (_, _) => Save(p => p with { EditorLineNumbers = !p.EditorLineNumbers });
+        this.FindControl<Button>("GuidesButton")!.Click += (_, _) => Save(p => p with { EditorIndentGuides = !p.EditorIndentGuides });
         this.FindControl<Button>("WrapButton")!.Click += (_, _) => Save(p => p with { EditorWrap = !p.EditorWrap });
         followText = new DispatcherTimer(TimeSpan.FromMilliseconds(200), DispatcherPriority.Background, (_, _) => { followText!.Stop(); model?.Find.FollowText(); }) { IsEnabled = false };
     }
@@ -72,6 +88,7 @@ public sealed partial class EditorView : UserControl
         base.OnDetachedFromVisualTree(e);
         Appearance.Changed -= OnAppearance;
         followText.Stop();
+        columns.End();
     }
 
     void OnAppearance(StudioPreferences p)
@@ -79,14 +96,41 @@ public sealed partial class EditorView : UserControl
         editor.FontFamily = p.EditorFont.Length > 0 ? new FontFamily(p.EditorFont + "," + Appearance.MonospaceStack) : Appearance.TerminalFontFamily(p);
         editor.FontSize = p.EditorFontSize;
         editor.WordWrap = p.EditorWrap;
-        editor.ShowLineNumbers = p.EditorLineNumbers;
+        ShowNumbers(p.EditorLineNumbers);
+        guides.IsOn = p.EditorIndentGuides;
+        editor.TextArea.TextView.InvalidateVisual();
         editor.Options.ShowSpaces = p.EditorWhitespace;
         editor.Options.ShowTabs = p.EditorWhitespace;
         editor.Options.IndentationSize = p.EditorTab;
         editor.Options.ConvertTabsToSpaces = p.EditorSpaces;
         model?.FollowSettings();
+        numbers.Text = p.EditorLineNumbers ? "行号：开" : "行号：关";
+        guidesText.Text = p.EditorIndentGuides ? "缩进线：开" : "缩进线：关";
         wrap.Text = p.EditorWrap ? "自动换行：开" : "自动换行：关";
         ApplyColours();
+        ShowPositionSoon();
+    }
+
+    /// <summary>The component puts its own margin and a dotted line there; ours takes the place of both.</summary>
+    void ShowNumbers(bool shown)
+    {
+        editor.ShowLineNumbers = shown;
+        // With the numbers the text begins behind their line, which goes from edge to edge; without them it needs some room of its own.
+        editor.Padding = new Thickness(shown ? 0 : 8, 0, 0, 0);
+        if (!shown) { gutter = null; return; }
+        if (gutter != null) return;
+        var margins = editor.TextArea.LeftMargins;
+        for (int i = margins.Count - 1; i >= 0; i--) if (margins[i] is LineNumberMargin || DottedLineMargin.IsDottedLineMargin(margins[i])) margins.RemoveAt(i);
+        margins.Insert(0, gutter = new EditorGutter());
+        ColourNumbers();
+    }
+
+    /// <summary>The number of the line, its block and its bracket stand out: they are drawn again when the caret moves. How
+    /// the text looks does not change.</summary>
+    void OnMoved()
+    {
+        gutter?.InvalidateVisual();
+        editor.TextArea.TextView.InvalidateVisual();
         ShowPositionSoon();
     }
 
@@ -102,6 +146,7 @@ public sealed partial class EditorView : UserControl
             model.Find.Selection = null;
             model.Find.Select = null;
         }
+        columns.End();
         model = next;
         found.Find = next?.Find;
         if (model != null)
@@ -200,8 +245,11 @@ public sealed partial class EditorView : UserControl
         if (model == null || !ReferenceEquals(editor.Document, model.Document)) return;
         var caret = editor.TextArea.Caret;
         position.Text = $"行 {caret.Line}，列 {caret.Column}";
-        int length = editor.SelectionLength;
-        selection.Text = length > 0 ? $"已选 {length} 个字符" + (editor.TextArea.Selection.IsMultiline ? $"，{editor.TextArea.Selection.EndPosition.Line - editor.TextArea.Selection.StartPosition.Line + 1} 行" : "") : "";
+        var selected = editor.TextArea.Selection;
+        int length = selected.Length, lines = Math.Abs(selected.EndPosition.Line - selected.StartPosition.Line) + 1;
+        string rows = lines == ColumnSelecting.Most ? $"{lines} 行（最多）" : $"{lines} 行";
+        selection.Text = selected is RectangleSelection ? length > 0 ? $"列选 {rows}，{length} 个字符" : $"列选 {rows}，同时输入"
+            : length > 0 ? $"已选 {length} 个字符" + (selected.IsMultiline ? $"，{lines} 行" : "") : "";
         size.Text = $"共 {model.Document.LineCount} 行，{model.Document.TextLength} 个字符";
     }
 
@@ -267,8 +315,14 @@ public sealed partial class EditorView : UserControl
         transformers.Insert(0, colorizer);
     }
 
+    IBrush? numberStrong, numberLine, numberCurrent;
+    void ColourNumbers() { if (gutter != null && numberStrong != null) gutter.Colour(editor.LineNumbersForeground, numberStrong, numberLine!, numberCurrent!); }
+
     void ApplyColours()
     {
+        // Also without colours; drawn again at once, since nothing below may change then.
+        bool byIndentation = model?.Language?.Id is "Python" or "YAML";
+        if (guides.ByIndentation != byIndentation) { guides.ByIndentation = byIndentation; editor.TextArea.TextView.InvalidateVisual(); }
         bool dark = ActualThemeVariant != ThemeVariant.Light;
         string scheme = Appearance.Current.TerminalScheme, key = scheme == TerminalSchemes.Auto ? "auto-" + (dark ? "dark" : "light") : scheme;
         string state = key + "|" + (model?.ColouredLanguage.Id ?? "");
@@ -279,7 +333,17 @@ public sealed partial class EditorView : UserControl
         Color background = Color.Parse(palette.Background!), foreground = Color.Parse(palette.Foreground!);
         editor.Background = new SolidColorBrush(background);
         editor.Foreground = new SolidColorBrush(foreground);
-        editor.LineNumbersForeground = new SolidColorBrush(EditorSyntax.Readable(Color.Parse(palette.BrightBlack!), foreground, background, 3));
+        // Between the scheme's background and its text: numbers one can read, the caret's more than the others.
+        IBrush Ink(double share, double least = 1) => new SolidColorBrush(EditorSyntax.Readable(EditorSyntax.Between(background, foreground, share), foreground, background, least));
+        editor.LineNumbersForeground = Ink(0.5, EditorSyntax.LeastContrast + 0.5);
+        (numberStrong, numberLine, numberCurrent) = (Ink(1, 7.5), Ink(0.22), new SolidColorBrush(foreground, 0.06));
+        ColourNumbers();
+        guides.Soft = Ink(0.17);
+        guides.Strong = Ink(0.5);
+        var beside = EditorSyntax.Readable(Color.Parse(palette.Cyan!), foreground, background, 3);
+        brackets.Brush = new SolidColorBrush(beside, 0.22);
+        brackets.Pen = new Pen(new SolidColorBrush(beside, 0.8), 1);
+        columns.Caret = new SolidColorBrush(Color.Parse(palette.Cursor ?? palette.Foreground!));
         editor.TextArea.Caret.CaretBrush = new SolidColorBrush(Color.Parse(palette.Cursor ?? palette.Foreground!));
         editor.TextArea.SelectionBrush = new SolidColorBrush(TerminalSchemes.SelectionOverlay(palette));
         editor.TextArea.SelectionForeground = null;

@@ -17,13 +17,17 @@
   <Color name="Bad"/>
   <RuleSet>
     <Span color="Comment"><Begin>^\s*[\#;]</Begin></Span>
+    <Span color="Comment"><Begin>^\s{0,200}[&quot;!](?=\s|$)</Begin></Span>
     <Rule color="Heading">^\s{0,200}\[[^\]]{0,400}\]</Rule>
+    <Rule color="Heading">^\s{0,20}%(packages|post|postun|pre|preun|pre-install|addon|anaconda|end|include|ksappend|onerror|traceback|certificate|description|prep|build|install|check|files|changelog)\b|^\s{0,200}&lt;/?[A-Za-z][\w.-]{0,60}(\s[^&gt;]{0,300})?&gt;</Rule>
+    <Rule color="Keyword">^\s{0,200}(set-window-option|virtual_ipaddress|virtual_router_id|set-environment|startup_message|track_interface|vrrp_sync_group|authentication|virtual_server|AllowOverride|ErrorDocument|RedirectMatch|RewriteEngine|defscrollback|vrrp_instance|track_script|RewriteBase|RewriteCond|RewriteRule|colorscheme|endfunction|global_defs|interactive|new-session|real_server|source-file|termcapinfo|vrrp_script|AddHandler|authconfig|authselect|bootloader|driverdisk|hardstatus|ignoredisk|mediacheck|set-option|syspurpose|timesource|unbind-key|clearpart|driftfile|firstboot|graphical|harddrive|leapsectz|multipath|partition|resolvers|run-shell|Redirect|SetEnvIf|autopart|autostep|bind-key|defaults|filetype|firewall|frontend|function|if-shell|inoremap|keyboard|makestep|nnoremap|poweroff|services|shutdown|timezone|userlist|vnoremap|volgroup|AddType|Include|Options|Require|augroup|autocmd|backend|cmdline|include|install|keyfile|liveimg|logging|network|noremap|reqpart|rtcsync|selinux|upgrade|zerombr|Header|SetEnv|elseif|global|listen|logdir|logvol|reboot|rescue|rootpw|server|setenv|sshkey|syntax|unbind|Allow|Match|Order|cdrom|endif|peers|realm|skipx|sshpw|Deny|Host|auth|bind|else|eula|halt|imap|lang|nmap|part|peer|pool|raid|setw|text|user|vmap|zfcp|let|map|nfs|set|if)(?=\s{0,100}([^\s=:]|$))(?![\w.*/@-])</Rule>
     <Rule color="Key">^\s{0,200}(export\s{1,20})?[\w.*/@-]{1,200}(\[[^\]]{0,100}\])?(?=\s{0,100}[=:])</Rule>
     <Rule color="Key">^\s{0,200}[A-Za-z][\w.-]{0,100}(?=\s{1,100}[^\s=:])</Rule>
     <Span color="String"><Begin>&quot;</Begin><End>&quot;</End><RuleSet><Span begin="\\" end="."/><Rule color="Variable">\$\{[^}]{0,200}\}|\$\([\w\ ./-]{0,200}\)|\$[A-Za-z_]\w*|\$[0-9@\#?!*$-]</Rule></RuleSet></Span>
     <Span color="String"><Begin>&#x27;</Begin><End>&#x27;</End></Span>
     <Rule color="Variable">\$\{[^}]{0,200}\}|\$\([\w\ ./-]{0,200}\)|\$[A-Za-z_]\w*|\$[0-9@\#?!*$-]|%[a-zA-Z](?=\b)|%\([^)]{0,100}\)s</Rule>
-    <Keywords color="Constant"><Word>true</Word><Word>false</Word><Word>yes</Word><Word>no</Word><Word>on</Word><Word>off</Word><Word>none</Word><Word>null</Word><Word>True</Word><Word>False</Word><Word>Yes</Word><Word>No</Word><Word>On</Word><Word>Off</Word><Word>None</Word></Keywords>
+    <Keywords color="Constant"><Word>true</Word><Word>false</Word><Word>yes</Word><Word>no</Word><Word>on</Word><Word>off</Word><Word>none</Word><Word>null</Word><Word>True</Word><Word>False</Word><Word>Yes</Word><Word>No</Word><Word>On</Word><Word>Off</Word><Word>None</Word><Word>enabled</Word><Word>disabled</Word><Word>enforcing</Word><Word>permissive</Word></Keywords>
+    <Rule color="Type">(?&lt;=^|\s)--[A-Za-z][\w-]{0,80}|(?&lt;=\s)-[A-Za-z]{1,6}(?=\s|$)</Rule>
     <Rule color="Function">\b[a-z][a-z0-9+.-]{1,10}://[^\s&quot;\&#x27;&lt;&gt;)]+</Rule>
     <Rule color="Constant">\b(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}(:\d{1,5}|/\d{1,2})?\b</Rule>
     <Rule color="Number">\b\d+(\.\d+)?(%|[kKmMgGtT]i?[bB]?|ms|s|m|h|d|w)?\b</Rule>

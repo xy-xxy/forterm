@@ -767,7 +767,7 @@ public sealed class Alpha7Tests
             ("Nginx", "server {\n  listen 80; # c\n  root /var/www;\n  set $a \"b\";\n  location / { }\n}\n", [("server", "Keyword"), ("location", "Keyword"), ("listen", "Key"), ("80", "Number"), ("# c", "Comment"), ("/var/www", "String"), ("$a", "Type"), ("\"b\"", "String")]),
             ("Dockerfile", "FROM alpine:3 AS base\n# c\nRUN apk add --no-cache curl\nENV A=1\n", [("FROM", "Keyword"), ("AS", "Keyword"), ("# c", "Comment"), ("RUN", "Keyword"), ("--no-cache", "Type")]),
             ("Makefile", "CC = gcc\nall: main.o\n\t$(CC) -o x # c\n", [("CC", "Key"), ("all", "Key"), ("$(CC)", "Type"), ("# c", "Comment")]),
-            ("Log", "2026-11-24 10:00:01 ERROR java.lang.NullPointerException at 10.0.0.1\n  at a.b.C(D.java:1)\n", [("2026-11-24 10:00:01", "Comment"), ("ERROR", "Bad"), ("java.lang.NullPointerException", "Bad"), ("10.0.0.1", "Number")]),
+            ("Log", "2026-11-24 10:00:01 ERROR java.lang.NullPointerException at 10.0.0.1\n  at a.b.C(D.java:1)\n", [("2026-11-24 10:00:01", "Type"), ("ERROR", "Bad"), ("java.lang.NullPointerException", "Bad"), ("10.0.0.1", "Number")]),
             ("SQL", "SELECT count(*) FROM `t` WHERE a = 'x' -- c\n", [("SELECT", "Keyword"), ("count", "Key"), ("`t`", "Key"), ("'x'", "String"), ("-- c", "Comment")]),
             ("Go", "func main() { x := \"a\" // c\n}\n", [("//", "Comment"), ("func", "Keyword"), ("main", "Key"), ("\"a\"", "String"), ("// c", "Comment")]),
             ("TOML", "# c\n[a.b]\nk = \"v\"\nn = 12\n", [("# c", "Comment"), ("[a.b]", "Keyword"), ("k", "Key"), ("\"v\"", "String"), ("12", "Number")]),
